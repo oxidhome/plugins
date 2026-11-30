@@ -11,7 +11,7 @@ This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypte
 
 > **Status: plugs, switches, dimmers, bulbs, strips and camera controls work; camera
 > video waits on media.** The component targets the `streaming-plugin` world (`oxidhome`
-> `d558f7d`):
+> `1af878b`):
 >
 > - **Works:** discovery by broadcast through the host's discovery socket (the
 >   `255.255.255.255` probe and the subnet broadcast of each local network the grant
@@ -198,7 +198,7 @@ reuse), nothing more is sent there until discovery finds the device again.
 
 ## Platform gaps
 
-These are what the SDK, the current WIT (`oxidhome:plugin@0.1.0` at oxidhome `d558f7d`)
+These are what the SDK, the current WIT (`oxidhome:plugin@0.1.0` at oxidhome `1af878b`)
 and the host lack for this plugin to run end to end. The plugin doesn't work around any
 of them by changing the WIT. Numbers are kept stable so code comments can refer to them.
 
@@ -220,10 +220,12 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
    trusts a camera's self-signed certificate on first use and pins it; for IP-literal
    URLs only the name check is skipped. Since oxidhome/oxidhome#242 the plugin uses the
    SDK's HTTP client, always through `send_streaming` so an error status is answered
-   without reading its body. The SDK's total timeout bounds each exchange up to the
-   response head, and the plugin bounds the rest of a LINKIE2 reply or snapshot by the
-   same deadline (a trickling camera can't hold a `tick` out of the watchdog's reach);
-   the live stream's body only has a 60 s idle timeout. For camera writes,
+   without reading its body. The plugin sets each exchange's total timeout (5 s for
+   LINKIE2, 10 s for a snapshot or the live stream's head, all under the SDK's 25 s
+   default), which bounds the head and, through `BodyReader::read_to_end`
+   (oxidhome/oxidhome#245), the rest of a LINKIE2 reply or snapshot, so a trickling camera
+   can't hold a `tick` out of the watchdog's reach; the live stream's body only has a 60 s
+   idle timeout. For camera writes,
    `Error::may_have_reached_server` decides `err` versus `unknown` up to the head; a body
    that fails after it counts as sent.
 5. **`credential-ref` sends the password as-is (Phase 9).** A host-run source on 19443

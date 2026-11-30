@@ -34,9 +34,7 @@ use oxidhome_sdk::bindings::oxidhome::plugin::types::{Error, KeyValue, Value};
 use oxidhome_sdk::streaming::discovery::{self, DiscoverySocket, LocalNetwork};
 use oxidhome_sdk::streaming::http::{self, BodyReader, StreamingResponse};
 use oxidhome_sdk::streaming::media::{MediaPipeline as WitPipeline, PipeWriter};
-use oxidhome_sdk::streaming::wasi::clocks::monotonic_clock;
 use oxidhome_sdk::streaming::wasi::http::types::ErrorCode;
-use oxidhome_sdk::streaming::wasi::io::poll::{Pollable, poll};
 use oxidhome_sdk::{Plugin, StreamingPlugin, host};
 
 use crate::kasa::Kasa;
@@ -285,28 +283,19 @@ impl Net for WasiNet {
     }
 
     fn https(&mut self, req: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, NetError> {
-        // One deadline for the exchange, by the clock and by a timer
-        // (either can run ahead of the other on a test host).
-        let deadline = Instant::now() + ms(timeout_ms);
-        let timer = monotonic_clock::subscribe_duration(nanos(ms(timeout_ms)));
         // Streamed even though the body is read whole: an error status is
         // the answer (401 and 403 mean the credentials were refused), its
         // body isn't needed, and failing to read it mustn't turn that
-        // answer into "maybe sent", as `send` would.
-        let request = request(req, ms(timeout_ms));
-        // The head gets what is left of the deadline, so nothing is
-        // dispatched after it.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || timer.ready() {
-            return Err(not_sent("timed out before sending"));
-        }
-        let mut resp = request
-            .total_timeout(left)
+        // answer into "maybe sent", as `send` would. The total timeout
+        // covers the head and `read_to_end`.
+        let mut resp = request(req, ms(timeout_ms))
+            .total_timeout(ms(timeout_ms))
             .send_streaming()
             .map_err(|e| net_error(&e))?;
         let mut head = head(&resp);
         if head.status < 400 {
-            head.body = read_to_end(resp.body(), &timer, deadline, max_body(req))?;
+            // The head has arrived, so a failed body reached the camera.
+            head.body = resp.body().read_to_end(max_body(req)).map_err(sent)?;
         }
         Ok(head)
     }
@@ -405,47 +394,6 @@ fn net_error(e: &http::Error) -> NetError {
         NetError::NotSent(msg)
     }
 }
-
-/// Reads the whole body, at most `max` bytes, before `timer` fires or
-/// `deadline` passes: the SDK's total timeout ends at the head of a
-/// streamed response.
-fn read_to_end(
-    body: &mut BodyReader,
-    timer: &Pollable,
-    deadline: Instant,
-    max: usize,
-) -> Result<Vec<u8>, NetError> {
-    let timed_out = || sent("timed out reading the answer");
-    let mut out = Vec::new();
-    loop {
-        // Checked before every read: a camera that keeps a little data
-        // ready would otherwise never reach the wait below.
-        if timer.ready() || Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        let room = max.saturating_sub(out.len()).saturating_add(1);
-        // The head has arrived, so a failed body reached the camera.
-        match body.read(room.min(READ_CHUNK)).map_err(sent)? {
-            None => return Ok(out),
-            Some(chunk) if chunk.is_empty() => {
-                if poll(&[body.pollable(), timer]).contains(&1) {
-                    return Err(timed_out());
-                }
-            }
-            Some(chunk) if chunk.len() > max - out.len() => {
-                return Err(sent(format!("answer larger than {max} bytes")));
-            }
-            Some(chunk) => out.extend_from_slice(&chunk),
-        }
-    }
-}
-
-fn nanos(d: Duration) -> u64 {
-    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// Largest read asked of a response body at once.
-const READ_CHUNK: usize = 64 * 1024;
 
 /// The live stream's body. Kept between calls, it wakes the plugin when
 /// data (or the end) arrives.
