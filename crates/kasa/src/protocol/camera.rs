@@ -391,6 +391,7 @@ pub fn snapshot_request(host: &str, port: u16, stream_auth: &str) -> HttpRequest
             ("Accept".into(), "image/*".into()),
         ],
         body: Vec::new(),
+        pin_key: None,
     }
 }
 

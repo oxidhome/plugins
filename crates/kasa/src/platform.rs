@@ -102,6 +102,20 @@ impl std::fmt::Display for NetError {
     }
 }
 
+/// What [`Net::udp_try_recv`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpRecv {
+    /// A datagram from this sender.
+    Datagram(Ipv4Addr, Vec<u8>),
+    /// Nothing is queued (or the socket failed or is closed).
+    Drained,
+    /// Nothing read yet, but more may be queued: the host discarded its
+    /// per-call bound of datagrams from senders the rules refuse before
+    /// reaching an allowed one. The host wakes the plugin when an allowed
+    /// one is waiting.
+    NotYet,
+}
+
 /// A long-lived response body (the live stream).
 pub trait ByteStream {
     /// Bytes available now, without blocking; `Ok(empty)` when none are
@@ -130,12 +144,12 @@ pub trait Net {
     /// devices on networks where the limited broadcast doesn't.
     fn local_networks(&mut self) -> Vec<LocalNetwork>;
     /// One received datagram, without blocking.
-    fn udp_try_recv(&mut self) -> Option<(Ipv4Addr, Vec<u8>)>;
+    fn udp_try_recv(&mut self) -> UdpRecv;
     /// Closes the discovery socket.
     fn udp_close(&mut self);
     /// One buffered HTTPS exchange with a camera. Cameras have
     /// self-signed certificates: the host trusts each on first use and
-    /// pins it per address and port.
+    /// pins it by `req.pin_key`, or per address and port without one.
     fn https(&mut self, req: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, NetError>;
     /// Opens a streaming HTTPS response: status and headers now, body via
     /// the returned stream.

@@ -56,6 +56,7 @@ pub fn talk_request(host: &str, port: u16, control_auth: &str, player_id: &str) 
             ("Accept".into(), "*/*".into()),
         ],
         body: Vec::new(),
+        pin_key: None,
     }
 }
 

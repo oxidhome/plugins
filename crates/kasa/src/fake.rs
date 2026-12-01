@@ -10,7 +10,7 @@ use std::rc::Rc;
 use serde_json::{Value as Json, json};
 
 use crate::media::PluginPipeConfig;
-use crate::platform::{ByteStream, Host, LocalNetwork, Net, NetError, PipeSink};
+use crate::platform::{ByteStream, Host, LocalNetwork, Net, NetError, PipeSink, UdpRecv};
 use crate::protocol::http::{HttpRequest, HttpResponse};
 use crate::protocol::{cipher, iot, linkie};
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{CommandResult, DeviceInfo};
@@ -306,6 +306,8 @@ pub struct FakeCam {
     pub stream: Vec<Vec<u8>>,
     pub jpeg: Vec<u8>,
     pub auth_seen: Vec<String>,
+    /// `(port, pin key)` of every request.
+    pub pins_seen: Vec<(u16, Option<String>)>,
 }
 
 impl FakeCam {
@@ -399,6 +401,9 @@ pub struct FakeNet {
     pub refuse_to: Vec<Ipv4Addr>,
     pub udp_sent: Vec<SocketAddrV4>,
     pub udp_inbox: VecDeque<(Ipv4Addr, Vec<u8>)>,
+    /// Receives that answer "not yet" (a flood of refused datagrams)
+    /// before the inbox is read.
+    pub udp_not_yet: usize,
     pub now_ms: u64,
     pub unix_ms: u64,
     pub slept_ms: u64,
@@ -479,8 +484,15 @@ impl Net for FakeNet {
         }
         Ok(())
     }
-    fn udp_try_recv(&mut self) -> Option<(Ipv4Addr, Vec<u8>)> {
-        self.udp_inbox.pop_front()
+    fn udp_try_recv(&mut self) -> UdpRecv {
+        if self.udp_not_yet > 0 {
+            self.udp_not_yet -= 1;
+            return UdpRecv::NotYet;
+        }
+        match self.udp_inbox.pop_front() {
+            Some((ip, data)) => UdpRecv::Datagram(ip, data),
+            None => UdpRecv::Drained,
+        }
     }
     fn udp_close(&mut self) {
         self.udp_open = false;
@@ -502,6 +514,7 @@ impl Net for FakeNet {
         }
         cam.auth_seen
             .push(req.header("Authorization").unwrap_or_default().to_string());
+        cam.pins_seen.push((req.port, req.pin_key.clone()));
         if let Some(s) = cam.status {
             return Ok(HttpResponse {
                 status: s,
@@ -544,6 +557,7 @@ impl Net for FakeNet {
             .ok_or_else(|| NetError::NotSent("refused".into()))?;
         cam.auth_seen
             .push(req.header("Authorization").unwrap_or_default().to_string());
+        cam.pins_seen.push((req.port, req.pin_key.clone()));
         Ok((
             HttpResponse {
                 status: 200,

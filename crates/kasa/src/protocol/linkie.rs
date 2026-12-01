@@ -241,6 +241,7 @@ pub fn build_request(
             ("Connection".into(), "keep-alive".into()),
         ],
         body,
+        pin_key: None,
     }
 }
 

@@ -799,6 +799,68 @@ fn bulb_and_dimmer_commands() {
     assert!(matches!(r, CommandResult::Err(Error::InvalidArgument(_))));
 }
 
+/// A receive that answers "not yet" (the host discarded a flood of
+/// refused datagrams before an allowed one) doesn't count as drained: the
+/// window stays open past its deadline and the reply behind the flood is
+/// read on a later tick.
+#[test]
+fn a_flood_of_refused_datagrams_keeps_the_window_open() {
+    let net = FakeNet {
+        now_ms: 1_000,
+        refuse_broadcast: true,
+        ..FakeNet::default()
+    };
+    let cfg = [("discovery_targets", Value::StringVal("192.168.1.10".into()))];
+    let mut k = Kasa::new(FakeHost::with_config(&cfg), net);
+    k.init();
+    k.tick();
+    k.net
+        .advance(crate::protocol::discovery::DISCOVERY_WINDOW_MS + 1);
+    k.net.udp_not_yet = 2;
+    k.tick();
+    assert!(k.net.udp_open, "kept open while the host says not yet");
+    let reply = json!({ "system": { "get_sysinfo": {
+        "type": "IOT.SMARTPLUGSWITCH", "model": "HS103(US)", "alias": "Late",
+        "deviceId": "LATE1", "mac": "AA:AA", "relay_state": 0 } } });
+    k.net.udp_inbox.push_back((
+        PLUG,
+        crate::protocol::cipher::encrypt(reply.to_string().as_bytes()),
+    ));
+    k.tick();
+    assert!(k.net.udp_open, "still not yet once more");
+    k.tick();
+    assert!(k.device_id_of("LATE1").is_some());
+    assert!(!k.net.udp_open, "closed once drained");
+}
+
+/// A flood that never ends still closes the window, one window past its
+/// deadline.
+#[test]
+fn an_endless_flood_closes_the_window_one_window_late() {
+    let window = crate::protocol::discovery::DISCOVERY_WINDOW_MS;
+    let net = FakeNet {
+        now_ms: 1_000,
+        refuse_broadcast: true,
+        udp_not_yet: usize::MAX,
+        ..FakeNet::default()
+    };
+    let cfg = [("discovery_targets", Value::StringVal("192.168.1.10".into()))];
+    let mut k = Kasa::new(FakeHost::with_config(&cfg), net);
+    k.init();
+    k.tick();
+    k.net.advance(window + 1);
+    k.tick();
+    assert!(k.net.udp_open);
+    // The deadline was set on the first tick: open until two windows
+    // after it.
+    k.net.advance(window - 2);
+    k.tick();
+    assert!(k.net.udp_open);
+    k.net.advance(1);
+    k.tick();
+    assert!(!k.net.udp_open);
+}
+
 fn with_camera(cfg: &[(&str, Value)], cam: FakeCam) -> Kasa<FakeHost, FakeNet> {
     let mut k = discovered(cfg, vec![(CAM, camera_discovery())]);
     k.net.cams.insert(CAM, cam);
@@ -953,6 +1015,31 @@ fn camera_commands_are_accepted_then_completed() {
         matches!(r, CommandResult::Err(Error::InvalidArgument(_))),
         "no PTZ on this camera"
     );
+}
+
+/// Every camera request names the camera's TLS pin key (its device id
+/// and port), so the host pins the certificate by device, not address.
+#[test]
+fn camera_requests_pin_the_certificate_by_device() {
+    let mut cam = FakeCam::basic();
+    cam.stream = vec![b"--data-boundary--\r\n".to_vec()];
+    let mut k = with_camera(&creds(), cam);
+    let cam_id = id(&k, "CAM1");
+    k.execute_command(
+        &cam_id,
+        &cmd("snap", &Ext::CameraControl.key(), "snapshot", vec![]),
+    );
+    k.tick();
+    k.setup_pipeline(&cam_id).unwrap();
+    let seen = &k.net.cams[&CAM].pins_seen;
+    let key = |port: u16| Some(format!("CAM1-{port}"));
+    assert!(seen.iter().all(|(port, k)| *k == key(*port)), "{seen:?}");
+    let linkie = crate::protocol::linkie::LINKIE_PORT;
+    let stream = crate::protocol::camera::STREAM_PORT;
+    // Polls on 10443, then the snapshot and the stream on 19443.
+    assert_eq!(seen[0].0, linkie, "{seen:?}");
+    let on_stream_port = seen.iter().filter(|(p, _)| *p == stream).count();
+    assert_eq!(on_stream_port, 2, "{seen:?}");
 }
 
 #[test]

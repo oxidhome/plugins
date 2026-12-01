@@ -25,7 +25,7 @@ use crate::mapping::{
     switch_fields,
 };
 use crate::media::{self, MediaPipeline, StreamSession};
-use crate::platform::{Host, LocalNetwork, Net, NetError};
+use crate::platform::{Host, LocalNetwork, Net, NetError, UdpRecv};
 use crate::protocol::camera::{self, OnOffFeature, PtzCapability, PtzDirection, PtzPreset};
 use crate::protocol::discovery::{self, Discovered, KasaClass};
 use crate::protocol::http::{control_auth, stream_auth};
@@ -1091,7 +1091,8 @@ impl<H: Host, N: Net> Kasa<H, N> {
             &control_auth(&user, &pass),
             req,
             &linkie::uuid_v4(rnd),
-        );
+        )
+        .pinned_to(kasa_id);
         let resp = self
             .net
             .https(&http, linkie::LINKIE_TIMEOUT_MS)
@@ -1412,9 +1413,15 @@ impl<H: Host, N: Net> Kasa<H, N> {
         }
         let mut drained = false;
         for _ in 0..MAX_REPLIES_PER_TICK {
-            let Some((ip, data)) = self.net.udp_try_recv() else {
-                drained = true;
-                break;
+            let (ip, data) = match self.net.udp_try_recv() {
+                UdpRecv::Datagram(ip, data) => (ip, data),
+                UdpRecv::Drained => {
+                    drained = true;
+                    break;
+                }
+                // A flood of refused datagrams may hide a reply: keep the
+                // window open and read again on the next wakeup or tick.
+                UdpRecv::NotYet => break,
             };
             // Only hosts a probe reached were asked: anyone after the
             // limited broadcast, otherwise the broadcast networks and the
@@ -1456,8 +1463,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 let until = *s
                     .listen_until_ms
                     .get_or_insert(now + discovery::DISCOVERY_WINDOW_MS);
-                // Replies still queued past the deadline (a slow tick) are
-                // read first, for at most one more window.
+                // Replies still queued past the deadline (a slow tick, or
+                // behind a flood of refused datagrams) are read first, for
+                // at most one more window.
                 now >= until && (drained || now >= until + discovery::DISCOVERY_WINDOW_MS)
             }
             _ => false,
@@ -1894,7 +1902,8 @@ impl<H: Host, N: Net> Kasa<H, N> {
         let Some(host) = self.devices.get(kasa_id).and_then(Physical::host) else {
             return unavailable("device is gone");
         };
-        let req = camera::snapshot_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass));
+        let req = camera::snapshot_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass))
+            .pinned_to(kasa_id);
         let resp = match self.net.https(&req, camera::SNAPSHOT_TIMEOUT_MS) {
             Ok(r) => r,
             // A read: nothing changed on the camera, so a retry is safe.
@@ -1959,7 +1968,8 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .get(kasa_id)
             .and_then(Physical::host)
             .ok_or("device is gone or its address is stale")?;
-        let req = multipart::stream_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass));
+        let req = multipart::stream_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass))
+            .pinned_to(kasa_id);
         let (head, body) = self
             .net
             .https_stream(&req, multipart::STREAM_CONNECT_TIMEOUT_MS)

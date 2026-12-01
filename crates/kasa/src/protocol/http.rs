@@ -40,6 +40,9 @@ pub struct HttpRequest {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The key the host pins the camera's certificate by
+    /// ([`tls_pin_key`]); `None` pins it by address and port.
+    pub pin_key: Option<String>,
 }
 
 impl HttpRequest {
@@ -48,6 +51,51 @@ impl HttpRequest {
     pub fn header(&self, name: &str) -> Option<&str> {
         find_header(&self.headers, name)
     }
+
+    /// Pins the certificate by the camera's identity instead of its
+    /// address ([`tls_pin_key`] of `kasa_id` and this port).
+    #[must_use]
+    pub fn pinned_to(mut self, kasa_id: &str) -> Self {
+        self.pin_key = Some(tls_pin_key(kasa_id, self.port));
+        self
+    }
+}
+
+/// Longest TLS pin key the host takes.
+pub const MAX_PIN_KEY_LEN: usize = 64;
+
+/// The TLS pin key for a camera's port: `<kasa id>-<port>`, so the pin
+/// follows the camera to any address (DHCP) and a device that answers
+/// with its id elsewhere but another certificate is refused. One key per
+/// port, because nothing documents that a camera serves the same
+/// certificate on 10443 and 19443.
+///
+/// Keys are 1 to 64 ASCII letters, digits, `-` or `_`. A Kasa `deviceId`
+/// (40 hex characters) is used as is. Any other id (a MAC address, for
+/// devices adopted without a `deviceId`, or an id with other characters
+/// or too long) becomes `h_` and the lowercase hex md5 of the id: the `_`
+/// keeps it apart from every id used as is, which is letters and digits
+/// only.
+#[must_use]
+pub fn tls_pin_key(kasa_id: &str, port: u16) -> String {
+    let suffix = format!("-{port}");
+    if !kasa_id.is_empty()
+        && kasa_id.len() + suffix.len() <= MAX_PIN_KEY_LEN
+        && kasa_id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        format!("{kasa_id}{suffix}")
+    } else {
+        format!("h_{}{suffix}", hex(&Md5::digest(kasa_id.as_bytes())))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// A buffered HTTPS response.
@@ -92,12 +140,7 @@ pub fn stream_auth(username: &str, password: &str) -> String {
 /// app.
 #[must_use]
 pub fn control_auth(username: &str, password: &str) -> String {
-    let digest = Md5::digest(password.as_bytes());
-    let hex = digest.iter().fold(String::with_capacity(32), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    });
-    basic(username, &hex)
+    basic(username, &hex(&Md5::digest(password.as_bytes())))
 }
 
 #[cfg(test)]
@@ -115,6 +158,50 @@ mod tests {
             control_auth("user@example.com", "secret"),
             "Basic dXNlckBleGFtcGxlLmNvbTo1ZWJlMjI5NGVjZDBlMGYwOGVhYjc2OTBkMmE2ZWU2OQ=="
         );
+    }
+
+    #[test]
+    fn pin_keys_follow_the_host_rules() {
+        let valid = |k: &str| {
+            (1..=MAX_PIN_KEY_LEN).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        let device_id = "8006F2E8A6C1B4D7E9F0A1B2C3D4E5F6A7B8C9D0";
+        assert_eq!(tls_pin_key(device_id, 19443), format!("{device_id}-19443"));
+        // Longest id used as is: 58 characters plus `-10443`.
+        let long = "A".repeat(MAX_PIN_KEY_LEN - 6);
+        assert_eq!(tls_pin_key(&long, 10443), format!("{long}-10443"));
+        for id in [
+            "AA:BB:CC:DD:EE:FF",
+            "",
+            "dev-1",
+            "dev_1",
+            "ü",
+            &"A".repeat(MAX_PIN_KEY_LEN - 5),
+        ] {
+            let key = tls_pin_key(id, 19443);
+            assert!(key.starts_with("h_") && key.ends_with("-19443"), "{key}");
+            assert!(valid(&key), "{key}");
+            assert_eq!(key, tls_pin_key(id, 19443), "deterministic");
+        }
+        assert_eq!(
+            tls_pin_key("AA:BB:CC:DD:EE:FF", 10443),
+            format!("h_{}-10443", hex(&Md5::digest(b"AA:BB:CC:DD:EE:FF")))
+        );
+        assert_ne!(tls_pin_key("dev-1", 1), tls_pin_key("dev_1", 1));
+        assert_ne!(tls_pin_key(device_id, 10443), tls_pin_key(device_id, 19443));
+        let req = HttpRequest {
+            method: Method::Get,
+            host: "10.0.0.5".into(),
+            port: 19443,
+            path: "/".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            pin_key: None,
+        }
+        .pinned_to(device_id);
+        assert_eq!(req.pin_key, Some(format!("{device_id}-19443")));
     }
 
     #[test]

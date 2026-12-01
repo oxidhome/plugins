@@ -10,7 +10,8 @@
 //! - Camera HTTPS (LINKIE2 on 10443, snapshots and the live stream on
 //!   19443) through the SDK's HTTP client (`oxidhome_sdk::streaming::http`).
 //!   The host trusts each camera's self-signed certificate on first use
-//!   and pins it. One deadline covers a whole exchange (a call blocked
+//!   and pins it by the camera's device id and port, at any address
+//!   (`HttpRequest::pinned_to`). One deadline covers a whole exchange (a call blocked
 //!   inside the host is out of the watchdog's reach), and the live
 //!   stream's body reader, kept between calls, wakes the plugin when
 //!   data arrives.
@@ -23,7 +24,7 @@
 //! called.
 
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{Command, CommandResult, DeviceInfo};
@@ -39,7 +40,7 @@ use oxidhome_sdk::{Plugin, StreamingPlugin, host};
 
 use crate::kasa::Kasa;
 use crate::media::{self, PluginPipeConfig};
-use crate::platform::{ByteStream, Host, Net, NetError, PipeSink};
+use crate::platform::{ByteStream, Host, Net, NetError, PipeSink, UdpRecv};
 use crate::protocol::camera::SNAPSHOT_MAX_BYTES;
 use crate::protocol::http::{HttpRequest, HttpResponse, Method};
 use crate::protocol::iot::{FrameDecoder, MAX_FRAME_BYTES};
@@ -260,14 +261,29 @@ impl Net for WasiNet {
         s.send_to(data, SocketAddr::V4(to)).map_err(not_sent)
     }
 
-    fn udp_try_recv(&mut self) -> Option<(Ipv4Addr, Vec<u8>)> {
+    fn udp_try_recv(&mut self) -> UdpRecv {
         // One at a time, so nothing waits in plugin memory where the
-        // host's readiness wakeup can't see it. An error is the OS's on
-        // this socket; the next run opens a new one.
-        let d = self.udp.as_ref()?.recv(1).ok()?.into_iter().next()?;
-        match d.from {
-            SocketAddr::V4(from) => Some((*from.ip(), d.data)),
-            SocketAddr::V6(_) => None,
+        // host's readiness wakeup can't see it.
+        let Some(socket) = self.udp.as_ref() else {
+            return UdpRecv::Drained;
+        };
+        loop {
+            match socket.recv(1) {
+                Ok(datagrams) => match datagrams.into_iter().next() {
+                    None => return UdpRecv::Drained,
+                    Some(d) => match d.from {
+                        SocketAddr::V4(from) => return UdpRecv::Datagram(*from.ip(), d.data),
+                        // Not on a v4 socket; skip it.
+                        SocketAddr::V6(_) => {}
+                    },
+                },
+                // The host discarded its bound of refused datagrams
+                // before an allowed one: more may be queued.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return UdpRecv::NotYet,
+                // The OS's error on this socket; the next run opens a
+                // new one.
+                Err(_) => return UdpRecv::Drained,
+            }
         }
     }
 
@@ -349,20 +365,25 @@ fn max_body(req: &HttpRequest) -> usize {
 /// `req` for the SDK client. Redirects aren't followed: a camera doesn't
 /// send them, and a same-origin one would keep the credentials. The
 /// client drops the headers `wasi:http` refuses and sets
-/// `content-length`.
+/// `content-length`. The request's pin key, when set, goes to
+/// `tls_pin_key`, so the host pins the certificate by device.
 fn request(req: &HttpRequest, timeout: Duration) -> http::Request {
     let url = format!("https://{}:{}{}", req.host, req.port, req.path);
     let method = match req.method {
         Method::Get => http::Method::Get,
         Method::Post => http::Method::Post,
     };
-    req.headers.iter().fold(
+    let r = req.headers.iter().fold(
         http::Request::new(method, url)
             .body(req.body.clone())
             .timeout(timeout)
             .max_redirects(0),
         |r, (k, v)| r.header(k.as_str(), v.as_bytes()),
-    )
+    );
+    match &req.pin_key {
+        Some(key) => r.tls_pin_key(key.as_str()),
+        None => r,
+    }
 }
 
 /// The response head, its body not read.
@@ -489,6 +510,12 @@ mod tests {
         let body_len = format!("body_len: {}", req.body.len());
         assert!(built.contains(&body_len), "{built}");
         assert!(built.contains("max_redirects: 0"), "{built}");
+        assert!(built.contains("pin_key: None"), "{built}");
+        let pinned = format!("{:?}", request(&req.pinned_to("8006AB"), ms(1)));
+        assert!(
+            pinned.contains("pin_key: Some(\"8006AB-10443\")"),
+            "{pinned}"
+        );
     }
 
     #[test]

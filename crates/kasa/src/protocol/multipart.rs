@@ -52,6 +52,7 @@ pub fn stream_request(host: &str, port: u16, stream_auth: &str) -> HttpRequest {
             ("Connection".into(), "keep-alive".into()),
         ],
         body: Vec::new(),
+        pin_key: None,
     }
 }
 

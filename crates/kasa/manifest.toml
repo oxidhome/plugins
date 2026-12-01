@@ -39,7 +39,7 @@ tick_interval_ms = 1000
 # - TCP 9999: plugs, switches, dimmers, bulbs and strips.
 # - HTTPS 10443: camera control (LINKIE2); HTTPS 19443: snapshots and
 #   the live stream. Cameras use self-signed certificates, which the host
-#   trusts on first use and pins.
+#   trusts on first use and pins per camera (device id and port).
 # Two-way audio (HTTPS 18443) isn't requested: nothing can feed it yet.
 network = [
   "udp://255.255.255.255:9999",

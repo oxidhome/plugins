@@ -11,14 +11,15 @@ This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypte
 
 > **Status: plugs, switches, dimmers, bulbs, strips and camera controls work; camera
 > video waits on media.** The component targets the `streaming-plugin` world (`oxidhome`
-> `1af878b`):
+> `637bff9`):
 >
 > - **Works:** discovery by broadcast through the host's discovery socket (the
 >   `255.255.255.255` probe and the subnet broadcast of each local network the grant
 >   covers), with `discovery_targets` as a unicast fallback; TCP 9999 to smart-home
 >   devices (polling, commands with H5 outcomes); and camera control and snapshots over
 >   HTTPS (LINKIE2 on 10443, snapshots on 19443) through the SDK's HTTP client, with the host
->   trusting each camera's self-signed certificate on first use and pinning it. The host
+>   trusting each camera's self-signed certificate on first use and pinning it by the
+>   camera's device id, so the pin follows the camera to a new address. The host
 >   checks every send, connect and request against the manifest's network rules.
 >   Discovery replies wake the plugin early; every tick, early or on the 1 s fallback
 >   cadence, also runs queued camera commands and due polls.
@@ -151,7 +152,12 @@ reuse), nothing more is sent there until discovery finds the device again.
   - UDP 9999 on the private ranges: the replies (devices answer from their own address),
     the subnet broadcast of each local network a rule covers whole, and
     `discovery_targets`. A rule narrower than the interface's network turns the subnet
-    broadcast off for it.
+    broadcast off for it: narrowing the grant to the cameras' addresses (or any range
+    smaller than the LAN) drops subnet broadcast discovery on that network, leaving the
+    limited broadcast and `discovery_targets`. The grant output lists each network hidden
+    this way (`hidden-local-network` in `oxidhome plugin grant`, `hidden_local_networks`
+    in the API), and the host logs a warning when the plugin first asks for its
+    networks.
   - TCP 9999: plugs, switches and bulbs.
   - HTTPS 10443: camera control.
   - HTTPS 19443: stream and snapshots.
@@ -172,19 +178,29 @@ reuse), nothing more is sent there until discovery finds the device again.
 
   Both encodings are trivially reversible or brute-forceable, and that is the firmware's
   scheme, not this plugin's. The password never goes to the cloud.
-- Camera certificates are self-signed. The host trusts each on first use and pins it per
-  address and port; a different certificate there is refused (and audited) until the
-  owner resets the pin with `oxidhome tls-pin reset`. Requests go to the camera's IP, so
-  the certificate's name isn't checked; the pin is what ties it to the camera. Whoever
-  answers first at that address when the pin is made is trusted, so a LAN attacker
-  present at that moment, or at an address a camera moves to, can still capture those
-  credentials. Use a dedicated Kasa account, or isolate cameras on their own VLAN.
+- Camera certificates are self-signed. The host trusts each on first use and pins it by
+  the camera's identity, not its address: every request names the TLS pin key
+  `<deviceId>-<port>` (one per port, 10443 and 19443, since nothing documents that a
+  camera serves one certificate on both). A Kasa `deviceId` is 40 hex characters and is
+  used as is; any other id (a MAC address, for a camera adopted without a `deviceId`) is
+  replaced by `h_` and its md5 in hex. A different certificate under a known key is
+  refused (and audited) at any address until the owner resets the pin with `oxidhome
+  tls-pin reset` (the host lists it as `key:<key>`). Requests go to the camera's IP, so
+  the certificate's name isn't checked; the pin is what ties it to the camera. Discovery
+  is plain UDP and runs no TLS, and every HTTPS request goes to an adopted camera, so
+  each carries its key; only a camera's first contact on each port is trust on first
+  use. Whoever answers then is trusted, so a LAN attacker present at that moment can
+  still capture the credentials. Use a dedicated Kasa account, or isolate cameras on
+  their own VLAN.
 - Discovery replies are unauthenticated UDP, and cameras are adopted automatically: any
   host that answers a probe as a camera is polled with the credential encodings. The
   plugin also follows a known device to a new address when discovery sees it there (DHCP
   changes), so a LAN attacker who answers with a camera's id moves the camera to its own
-  address, where no pin exists yet. Turn `discovery` off once cameras are adopted to
-  freeze the device list and their addresses.
+  address. Its certificate then fails the pin the camera already has, so the
+  credentials aren't sent,
+  but the camera is unreachable until discovery sees the real one again. Turn
+  `discovery` off once cameras are adopted to freeze the device list and their
+  addresses.
 - The IOT protocol has no authentication. Anyone on the LAN can switch these devices,
   and the plugin adds no protection.
 - Every device reply is untrusted:
@@ -198,7 +214,7 @@ reuse), nothing more is sent there until discovery finds the device again.
 
 ## Platform gaps
 
-These are what the SDK, the current WIT (`oxidhome:plugin@0.1.0` at oxidhome `1af878b`)
+These are what the SDK, the current WIT (`oxidhome:plugin@0.1.0` at oxidhome `637bff9`)
 and the host lack for this plugin to run end to end. The plugin doesn't work around any
 of them by changing the WIT. Numbers are kept stable so code comments can refer to them.
 
@@ -211,14 +227,22 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
    `[capabilities] network`.
 2. **Closed (8.3, oxidhome/oxidhome#231).** Broadcast goes through the host's discovery
    socket (`oxidhome_sdk::streaming::discovery`), behind a `udp` rule naming
-   `255.255.255.255:9999`. `discovery_targets` stays as a unicast fallback.
+   `255.255.255.255:9999`. `discovery_targets` stays as a unicast fallback. Since
+   oxidhome/oxidhome#250 an empty receive means the queue is drained, and `WouldBlock`
+   means the host discarded its bound of refused datagrams before an allowed one: the
+   plugin then keeps the listening window open and reads again on the next wakeup or
+   tick (for at most one more window), so a flood can't close it early.
 3. **Closed (8.3, oxidhome/oxidhome#231).** `host-network::local-networks` lists the
    host's networks the grant covers whole; the plugin sends each one's subnet broadcast.
    (It doesn't unicast-sweep them as the Scrypted plugin does; cameras that ignore
-   broadcast go in `discovery_targets`.)
+   broadcast go in `discovery_targets`.) Since oxidhome/oxidhome#250 the grant output
+   lists the networks a narrowed grant hides (see
+   [Required capabilities](#required-capabilities)).
 4. **Closed (oxidhome/oxidhome#223).** Camera HTTPS runs over `wasi:http`. The host
    trusts a camera's self-signed certificate on first use and pins it; for IP-literal
-   URLs only the name check is skipped. Since oxidhome/oxidhome#242 the plugin uses the
+   URLs only the name check is skipped. Since oxidhome/oxidhome#249 the pin is keyed by
+   the camera's device id and port (`Request::tls_pin_key`), not its address (see
+   [Security model](#security-model)). Since oxidhome/oxidhome#242 the plugin uses the
    SDK's HTTP client, always through `send_streaming` so an error status is answered
    without reading its body. The plugin sets each exchange's total timeout (5 s for
    LINKIE2, 10 s for a snapshot or the live stream's head, all under the SDK's 25 s
