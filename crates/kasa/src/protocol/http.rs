@@ -61,7 +61,8 @@ impl HttpRequest {
     }
 }
 
-/// Longest TLS pin key the host takes.
+/// Longest TLS pin key the host takes (the SDK's `MAX_PIN_KEY_LEN`; this
+/// module stays free of the SDK).
 pub const MAX_PIN_KEY_LEN: usize = 64;
 
 /// The TLS pin key for a camera's port: `<kasa id>-<port>`, so the pin
@@ -73,9 +74,10 @@ pub const MAX_PIN_KEY_LEN: usize = 64;
 /// Keys are 1 to 64 ASCII letters, digits, `-` or `_`, and the host
 /// compares them without case, while device ids here are case-sensitive.
 /// So only an id of digits and uppercase letters is used as is (a Kasa
-/// `deviceId` is 40 uppercase hex characters). Any other id (one with
-/// lowercase letters, a MAC address for devices adopted without a
-/// `deviceId`, other characters, or too long) becomes `h_` and the
+/// `deviceId` is 40 uppercase hex characters, a camera's `mic_mac` 12).
+/// Any other id (one with lowercase letters, a colon-separated MAC for
+/// devices adopted without a `deviceId`, other characters, or too long)
+/// becomes `h_` and the
 /// lowercase hex md5 of the id: the `_` keeps it apart from every id used
 /// as is, and two ids that differ only in case get different keys.
 #[must_use]

@@ -511,6 +511,11 @@ mod tests {
         assert!(built.contains(&body_len), "{built}");
         assert!(built.contains("max_redirects: 0"), "{built}");
         assert!(built.contains("pin_key: None"), "{built}");
+        // The protocol module keeps its own copy of the SDK's limit.
+        assert_eq!(
+            crate::protocol::http::MAX_PIN_KEY_LEN,
+            http::MAX_PIN_KEY_LEN
+        );
         let pinned = format!("{:?}", request(&req.pinned_to("8006AB"), ms(1)));
         assert!(
             pinned.contains("pin_key: Some(\"8006AB-10443\")"),

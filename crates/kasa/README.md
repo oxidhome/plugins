@@ -181,10 +181,11 @@ reuse), nothing more is sent there until discovery finds the device again.
 - Camera certificates are self-signed. The host trusts each on first use and pins it by
   the camera's identity, not its address: every request names the TLS pin key
   `<deviceId>-<port>` (one per port, 10443 and 19443, since nothing documents that a
-  camera serves one certificate on both). A Kasa `deviceId` (40 uppercase hex
-  characters) is used as is; any other id (with lowercase letters, which the host's
-  case-insensitive keys would merge with another id, or a MAC address, for a camera
-  adopted without a `deviceId`) is replaced by `h_` and its md5 in hex. A different certificate under a known key is
+  camera serves one certificate on both). An id of digits and uppercase letters (a Kasa
+  `deviceId`, 40 hex characters, or a camera's separatorless `mic_mac` when it was
+  adopted without one) is used as is; any other id (with lowercase letters, which the
+  host's case-insensitive keys would merge with another id, or a colon-separated MAC)
+  is replaced by `h_` and its md5 in hex. A different certificate under a known key is
   refused (and audited) at any address until the owner resets the pin with `oxidhome
   tls-pin reset` (the host lists it as `key:<key>`). Requests go to the camera's IP, so
   the certificate's name isn't checked; the pin is what ties it to the camera. Discovery
@@ -200,10 +201,10 @@ reuse), nothing more is sent there until discovery finds the device again.
   address. On a port the camera was already contacted on, the attacker's certificate
   fails the pin and those credentials aren't sent; a port not contacted yet (19443
   before the first snapshot or stream) pins the attacker's certificate on first use
-  and sends it those credentials. Either way
-  the camera is unreachable until discovery sees the real one again. Turn
-  `discovery` off once cameras are adopted to freeze the device list and their
-  addresses.
+  and sends it those credentials. Either way the camera is unreachable until discovery
+  sees the real one again, and on a port pinned to the attacker until the owner resets
+  that pin. Turn `discovery` off once cameras are adopted to freeze the device list and
+  their addresses.
 - The IOT protocol has no authentication. Anyone on the LAN can switch these devices,
   and the plugin adds no protection.
 - Every device reply is untrusted:
