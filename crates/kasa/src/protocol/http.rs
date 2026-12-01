@@ -70,18 +70,22 @@ pub const MAX_PIN_KEY_LEN: usize = 64;
 /// port, because nothing documents that a camera serves the same
 /// certificate on 10443 and 19443.
 ///
-/// Keys are 1 to 64 ASCII letters, digits, `-` or `_`. A Kasa `deviceId`
-/// (40 hex characters) is used as is. Any other id (a MAC address, for
-/// devices adopted without a `deviceId`, or an id with other characters
-/// or too long) becomes `h_` and the lowercase hex md5 of the id: the `_`
-/// keeps it apart from every id used as is, which is letters and digits
-/// only.
+/// Keys are 1 to 64 ASCII letters, digits, `-` or `_`, and the host
+/// compares them without case, while device ids here are case-sensitive.
+/// So only an id of digits and uppercase letters is used as is (a Kasa
+/// `deviceId` is 40 uppercase hex characters). Any other id (one with
+/// lowercase letters, a MAC address for devices adopted without a
+/// `deviceId`, other characters, or too long) becomes `h_` and the
+/// lowercase hex md5 of the id: the `_` keeps it apart from every id used
+/// as is, and two ids that differ only in case get different keys.
 #[must_use]
 pub fn tls_pin_key(kasa_id: &str, port: u16) -> String {
     let suffix = format!("-{port}");
     if !kasa_id.is_empty()
         && kasa_id.len() + suffix.len() <= MAX_PIN_KEY_LEN
-        && kasa_id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && kasa_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
     {
         format!("{kasa_id}{suffix}")
     } else {
@@ -177,6 +181,7 @@ mod tests {
             "",
             "dev-1",
             "dev_1",
+            "cam1",
             "ü",
             &"A".repeat(MAX_PIN_KEY_LEN - 5),
         ] {
@@ -190,6 +195,9 @@ mod tests {
             format!("h_{}-10443", hex(&Md5::digest(b"AA:BB:CC:DD:EE:FF")))
         );
         assert_ne!(tls_pin_key("dev-1", 1), tls_pin_key("dev_1", 1));
+        // The host compares keys without case; device ids are
+        // case-sensitive.
+        assert!(!tls_pin_key("CAM1", 19443).eq_ignore_ascii_case(&tls_pin_key("cam1", 19443)));
         assert_ne!(tls_pin_key(device_id, 10443), tls_pin_key(device_id, 19443));
         let req = HttpRequest {
             method: Method::Get,

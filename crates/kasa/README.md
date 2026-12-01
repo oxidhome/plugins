@@ -181,9 +181,10 @@ reuse), nothing more is sent there until discovery finds the device again.
 - Camera certificates are self-signed. The host trusts each on first use and pins it by
   the camera's identity, not its address: every request names the TLS pin key
   `<deviceId>-<port>` (one per port, 10443 and 19443, since nothing documents that a
-  camera serves one certificate on both). A Kasa `deviceId` is 40 hex characters and is
-  used as is; any other id (a MAC address, for a camera adopted without a `deviceId`) is
-  replaced by `h_` and its md5 in hex. A different certificate under a known key is
+  camera serves one certificate on both). A Kasa `deviceId` (40 uppercase hex
+  characters) is used as is; any other id (with lowercase letters, which the host's
+  case-insensitive keys would merge with another id, or a MAC address, for a camera
+  adopted without a `deviceId`) is replaced by `h_` and its md5 in hex. A different certificate under a known key is
   refused (and audited) at any address until the owner resets the pin with `oxidhome
   tls-pin reset` (the host lists it as `key:<key>`). Requests go to the camera's IP, so
   the certificate's name isn't checked; the pin is what ties it to the camera. Discovery
@@ -196,9 +197,11 @@ reuse), nothing more is sent there until discovery finds the device again.
   host that answers a probe as a camera is polled with the credential encodings. The
   plugin also follows a known device to a new address when discovery sees it there (DHCP
   changes), so a LAN attacker who answers with a camera's id moves the camera to its own
-  address. Its certificate then fails the pin the camera already has, so the
-  credentials aren't sent,
-  but the camera is unreachable until discovery sees the real one again. Turn
+  address. On a port the camera was already contacted on, the attacker's certificate
+  fails the pin and those credentials aren't sent; a port not contacted yet (19443
+  before the first snapshot or stream) pins the attacker's certificate on first use
+  and sends it those credentials. Either way
+  the camera is unreachable until discovery sees the real one again. Turn
   `discovery` off once cameras are adopted to freeze the device list and their
   addresses.
 - The IOT protocol has no authentication. Anyone on the LAN can switch these devices,
@@ -308,7 +311,8 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
 
 ## TODO
 
-- Talkback glue once the WIT has an outbound audio path (gap 11).
+- Talkback glue once the WIT has an outbound audio path (gap 11); its 18443 requests
+  need the camera's pin key too (`HttpRequest::pinned_to`).
 - Snapshot fallback: return the last good JPEG for up to 10 minutes when the camera is
   slow, as the Scrypted plugin does.
 - Cache SPS/PPS per camera for a fast stream start, once the pipeline can take it.

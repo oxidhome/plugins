@@ -11,10 +11,10 @@
 //!   19443) through the SDK's HTTP client (`oxidhome_sdk::streaming::http`).
 //!   The host trusts each camera's self-signed certificate on first use
 //!   and pins it by the camera's device id and port, at any address
-//!   (`HttpRequest::pinned_to`). One deadline covers a whole exchange (a call blocked
-//!   inside the host is out of the watchdog's reach), and the live
-//!   stream's body reader, kept between calls, wakes the plugin when
-//!   data arrives.
+//!   (`HttpRequest::pinned_to`). One deadline covers a whole exchange
+//!   (a call blocked inside the host is out of the watchdog's reach), and
+//!   the live stream's body reader, kept between calls, wakes the plugin
+//!   when data arrives.
 //! - `host-media`: the import is wired, but the host answers
 //!   `unavailable` until Phase 9.
 //!
