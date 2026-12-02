@@ -130,8 +130,11 @@ pub fn parse_reply(plain: &[u8]) -> Result<Value, SmartError> {
     let outer = get_i64(&v, "error_code").ok_or(SmartError::Malformed)?;
     for code in [
         Some(outer),
-        v.pointer("/result/responseData/error_code")
-            .and_then(Value::as_i64),
+        // `control_child` nests the outlet's own reply: it must confirm too.
+        match v.pointer("/result/responseData") {
+            Some(rd) => Some(get_i64(rd, "error_code").ok_or(SmartError::Malformed)?),
+            None => None,
+        },
     ]
     .into_iter()
     .flatten()
@@ -292,6 +295,10 @@ mod tests {
             parse_reply(b"{}"),
             Err(SmartError::Malformed),
             "no confirmation"
+        );
+        assert_eq!(
+            parse_reply(br#"{"error_code":0,"result":{"responseData":{}}}"#),
+            Err(SmartError::Malformed)
         );
         let list = json!({"error_code":0,"result":{"child_device_list":[
             {"device_id":"B","position":1,"nickname":"","device_on":false},

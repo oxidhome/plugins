@@ -75,7 +75,10 @@ An IOT reply moves it back.
 - **State.** `get_device_info`, `get_led_info` and, for devices with outlets,
   `get_child_device_list` are mapped onto the same model as IOT. A plug that lists
   outlets becomes a strip, a switch that reports brightness a dimmer. Nicknames
-  (base64) name the devices on the first read.
+  (base64) and firmware versions fill in on the first read; for every protocol, a
+  device's name follows its alias when a read reports a new one. A device that moves
+  from IOT to KLAP/TPAP loses its energy meter (not read over SMART); an IOT reply
+  brings it back.
 
 Power strips were not modeled in the Scrypted plugin. Here each outlet uses the
 documented `context.child_ids` addressing, with the child id exactly as the strip
@@ -128,7 +131,7 @@ Every device carries the metadata `kasa_id`, `kasa_class`, `address` and `mac`.
 ### Command outcomes (H5)
 
 **Plugs, switches, dimmers, bulbs and strips** answer each command synchronously, in one
-TCP exchange:
+TCP exchange (or a few HTTP ones for KLAP and TPAP, login included):
 
 | What happened | Result |
 |---|---|

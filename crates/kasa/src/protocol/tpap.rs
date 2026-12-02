@@ -267,7 +267,11 @@ pub fn parse_register(v: &Value) -> Result<Register, TpapError> {
         dev_random: b64("dev_random")?,
         dev_share: b64("dev_share")?,
         iterations,
-        extra_crypt: r.get("extra_crypt").filter(|e| e.is_object()).cloned(),
+        extra_crypt: match r.get("extra_crypt") {
+            None | Some(Value::Null) => None,
+            Some(e) if e.is_object() => Some(e.clone()),
+            Some(_) => return Err(TpapError::Malformed("extra_crypt")),
+        },
     })
 }
 
@@ -304,29 +308,44 @@ pub fn default_passcode(mac: &str) -> Option<String> {
 /// The `userpw` passcode for the account, as `extra_crypt` asks:
 /// `password_shadow` (`passwd_id` 2: SHA-1 hex of the password; 3: SHA-1
 /// hex of `md5hex(user)_<MAC>`), `password_sha_with_salt` (SHA-256 hex
-/// of `admin|user ‖ salt ‖ password`), else `user/password`.
-#[must_use]
-pub fn account_passcode(extra: Option<&Value>, user: &str, password: &str, mac: &str) -> String {
-    let plain = || format!("{user}/{password}");
+/// of `admin|user ‖ salt ‖ password`), else (no `extra_crypt`, or no
+/// `type`) `user/password`.
+///
+/// # Errors
+///
+/// A transform the plugin doesn't know, or one missing its input: refused
+/// before the login, since a wrong passcode counts toward the lockout.
+pub fn account_passcode(
+    extra: Option<&Value>,
+    user: &str,
+    password: &str,
+    mac: &str,
+) -> Result<String, TpapError> {
+    let plain = || Ok(format!("{user}/{password}"));
     let Some(e) = extra else {
         return plain();
     };
     let kind = get_str(e, "type").unwrap_or_default().to_ascii_lowercase();
     let p = e.get("params").unwrap_or(&Value::Null);
     match kind.as_str() {
+        "" => plain(),
         "password_shadow" => match get_i64(p, "passwd_id") {
-            Some(2) => hex_lower(&Sha1::digest(password.as_bytes())),
-            Some(3) if !user.is_empty() && mac.len() == 12 => {
-                let mac = mac
+            Some(2) => Ok(hex_lower(&Sha1::digest(password.as_bytes()))),
+            Some(3) => {
+                let hex: String = mac.chars().filter(char::is_ascii_hexdigit).collect();
+                if user.is_empty() || hex.len() != 12 {
+                    return Err(TpapError::Malformed("mac"));
+                }
+                let mac = hex
                     .as_bytes()
                     .chunks(2)
                     .map(|c| String::from_utf8_lossy(c).to_ascii_uppercase())
                     .collect::<Vec<_>>()
                     .join(":");
                 let md5u = hex_lower(&Md5::digest(user.as_bytes()));
-                hex_lower(&Sha1::digest(format!("{md5u}_{mac}").as_bytes()))
+                Ok(hex_lower(&Sha1::digest(format!("{md5u}_{mac}").as_bytes())))
             }
-            _ => password.to_string(),
+            _ => Err(TpapError::Unsupported("that password_shadow id".into())),
         },
         "password_sha_with_salt" => {
             let name = if get_i64(p, "sha_name") == Some(0) {
@@ -336,14 +355,14 @@ pub fn account_passcode(extra: Option<&Value>, user: &str, password: &str, mac: 
             };
             let salt = get_str(p, "sha_salt")
                 .and_then(|s| B64.decode(s).ok())
-                .unwrap_or_default();
+                .ok_or(TpapError::Malformed("sha_salt"))?;
             let mut h = Sha256::new();
             h.update(name);
             h.update(salt);
             h.update(password);
-            hex_lower(&h.finalize())
+            Ok(hex_lower(&h.finalize()))
         }
-        _ => plain(),
+        _ => Err(TpapError::Unsupported("that extra_crypt type".into())),
     }
 }
 
@@ -959,15 +978,15 @@ mod tests {
 
     #[test]
     fn account_passcodes_follow_extra_crypt() {
-        assert_eq!(account_passcode(None, "u", "p", ""), "u/p");
+        assert_eq!(account_passcode(None, "u", "p", "").unwrap(), "u/p");
         let shadow2 = json!({"type":"password_shadow","params":{"passwd_id":2}});
         assert_eq!(
-            account_passcode(Some(&shadow2), "u", "secret", ""),
+            account_passcode(Some(&shadow2), "u", "secret", "").unwrap(),
             hex_lower(&Sha1::digest(b"secret"))
         );
         let shadow3 = json!({"type":"password_shadow","params":{"passwd_id":3}});
         assert_eq!(
-            account_passcode(Some(&shadow3), "u", "p", "aabbccddeeff"),
+            account_passcode(Some(&shadow3), "u", "p", "aabbccddeeff").unwrap(),
             hex_lower(&Sha1::digest(
                 format!("{}_AA:BB:CC:DD:EE:FF", hex_lower(&Md5::digest(b"u"))).as_bytes()
             ))
@@ -975,8 +994,19 @@ mod tests {
         let salted =
             json!({"type":"password_sha_with_salt","params":{"sha_name":0,"sha_salt":"c2FsdA=="}});
         assert_eq!(
-            account_passcode(Some(&salted), "u", "p", ""),
+            account_passcode(Some(&salted), "u", "p", "").unwrap(),
             hex_lower(&Sha256::digest(b"adminsaltp"))
+        );
+        for bad in [
+            json!({"type":"password_shadow","params":{"passwd_id":9}}),
+            json!({"type":"rot13"}),
+            json!({"type":"password_sha_with_salt","params":{}}),
+        ] {
+            assert!(account_passcode(Some(&bad), "u", "p", "").is_err(), "{bad}");
+        }
+        assert!(
+            account_passcode(Some(&shadow3), "u", "p", "").is_err(),
+            "no MAC"
         );
     }
 

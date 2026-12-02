@@ -7,7 +7,7 @@ use crate::protocol::discovery::{MAX_SWEEP_HOSTS, SweepTarget};
 use oxidhome_sdk::bindings::oxidhome::plugin::types::Value;
 
 /// Resolved configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Config {
     /// Run UDP discovery at all.
     pub discovery: bool,
@@ -30,6 +30,29 @@ pub struct Config {
     pub camera_motion: bool,
     /// Config problems, logged once at init.
     pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for Config {
+    // The account stays out of logs and test output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("discovery", &self.discovery)
+            .field("broadcast", &self.broadcast)
+            .field("sweep", &self.sweep)
+            .field("discovery_interval_ms", &self.discovery_interval_ms)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field(
+                "kasa_username",
+                &self.kasa_username.as_ref().map(|_| "<set>"),
+            )
+            .field(
+                "kasa_password",
+                &self.kasa_password.as_ref().map(|_| "<set>"),
+            )
+            .field("camera_motion", &self.camera_motion)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -208,6 +231,11 @@ mod tests {
         assert!(c.in_sweep(Ipv4Addr::new(192, 168, 1, 9)));
         assert!(c.in_sweep(Ipv4Addr::new(10, 0, 0, 7)));
         assert!(!c.in_sweep(Ipv4Addr::new(10, 0, 0, 8)));
+        let dbg = format!("{c:?}");
+        assert!(
+            !dbg.contains("pw\"") && !dbg.contains("me@example.com"),
+            "{dbg}"
+        );
         assert_eq!(c.credentials(), Some(("me@example.com", "pw")));
         assert!(c.camera_motion);
         assert!(c.discovery, "a mistyped value keeps the default");

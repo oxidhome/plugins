@@ -513,7 +513,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             && self
                 .devices
                 .get(&d.id)
-                .is_some_and(|p| p.smart.is_none() && !p.unreachable)
+                .is_some_and(|p| p.smart.is_none() && !p.unreachable && !p.address_stale)
         {
             return;
         }
@@ -556,7 +556,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 p.ident.firmware = Some(fw.to_string());
                 changed = true;
             }
-            if live && p.smart != d.smart {
+            if live && p.smart != d.smart && smart_capable(p.class) {
                 let was = p.protocol();
                 if d.smart.is_some() {
                     // No KLAP/TPAP energy reads; an IOT reply restores it.
@@ -686,8 +686,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .find(|(id, p)| {
                 p.ident.mac.as_deref().is_some_and(|m| norm_mac(m) == mac)
                     && (p.ident.mac.as_deref() == Some(id.as_str())
-                        || p.smart.is_some()
-                        || d.smart.is_some())
+                        || ((p.smart.is_some() || d.smart.is_some()) && smart_capable(p.class)))
             })
             .map(|(id, _)| id.clone())
     }
@@ -926,13 +925,13 @@ impl<H: Host, N: Net> Kasa<H, N> {
         }
         // KLAP/TPAP discovery carries no name or firmware: reads fill
         // them in (and follow a rename in the Kasa app or an update).
-        if let Some(alias) = s.alias.as_deref().map(clip)
+        if let Some(alias) = s.alias.as_deref().filter(|a| !a.is_empty()).map(clip)
             && alias != p.ident.name
         {
             p.ident.name = alias.to_string();
             reregister = true;
         }
-        if let Some(fw) = s.sw_ver.as_deref().map(clip)
+        if let Some(fw) = s.sw_ver.as_deref().filter(|f| !f.is_empty()).map(clip)
             && p.ident.firmware.as_deref() != Some(fw)
         {
             p.ident.firmware = Some(fw.to_string());
@@ -2647,6 +2646,14 @@ fn emeter_capable(class: KasaClass) -> bool {
     matches!(
         class,
         KasaClass::Plug | KasaClass::Switch | KasaClass::Dimmer
+    )
+}
+
+/// Families a KLAP/TPAP device can be (no bulbs or cameras over SMART).
+fn smart_capable(class: KasaClass) -> bool {
+    matches!(
+        class,
+        KasaClass::Plug | KasaClass::Switch | KasaClass::Dimmer | KasaClass::Strip
     )
 }
 

@@ -525,6 +525,26 @@ mod tests {
     }
 
     #[test]
+    fn klap_and_tpap_go_over_plain_http_with_their_cookie() {
+        let req = HttpRequest {
+            method: Method::Post,
+            host: "192.168.1.30".into(),
+            port: 80,
+            path: "/app/request?seq=5".into(),
+            headers: vec![("Cookie".into(), "TP_SESSIONID=abc".into())],
+            body: vec![1, 2, 3],
+            pin_key: None,
+        };
+        let built = format!("{:?}", request(&req, ms(1), false));
+        assert!(
+            built.contains("\"http://192.168.1.30:80/app/request?seq=5\""),
+            "{built}"
+        );
+        assert!(built.contains("\"cookie\""), "{built}");
+        assert!(built.contains("pin_key: None"), "{built}");
+    }
+
+    #[test]
     fn errors_split_by_whether_the_request_went_out() {
         let http = |code| net_error(&http::Error::Http(code));
         for code in [

@@ -355,9 +355,17 @@ fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Sess
         "TPAP pake_register",
     )?;
     let reg = tpap::parse_register(&reg).map_err(|e| tpap_failure("TPAP pake_register", e))?;
-    let secret = default.unwrap_or_else(|(user, pass)| {
-        tpap::account_passcode(reg.extra_crypt.as_ref(), &user, pass, &disc.mac)
-    });
+    let secret = match default {
+        Ok(s) => s,
+        Err((user, pass)) => {
+            tpap::account_passcode(reg.extra_crypt.as_ref(), &user, pass, &disc.mac)
+                .map_err(|e| tpap_failure("TPAP pake_register", e))?
+        }
+    };
+    // PBKDF2 and the curve math are the slow part: not past the budget.
+    if over(net, target) {
+        return Err(Failure::NotSent(BUDGET.into()));
+    }
     let mut x = [0u8; 32];
     net.random(&mut x);
     let proof = tpap::prove(&secret, &reg, &user_random, &x)
