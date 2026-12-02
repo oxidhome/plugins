@@ -53,8 +53,19 @@ toml = { version = "1.1.2", default-features = false, features = ["parse", "serd
 # crates/kasa: Basic-auth and LINKIE2 encodings, md5 for camera auth,
 # and the device JSON.
 base64 = "0.22"
-md-5 = "0.10"
+md-5 = "0.11"
 serde_json = "1"
+# crates/kasa: KLAP (SHA-1/SHA-256 digests, AES-128-CBC) and TPAP
+# (SPAKE2+ over P-256, PBKDF2, HKDF, HMAC, AES-128-CCM), all RustCrypto.
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+ccm = { version = "0.6", default-features = false, features = ["alloc"] }
+hkdf = "0.13"
+hmac = "0.13"
+p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha1 = "0.11"
+sha2 = "0.11"
 
 [profile.release]
 lto = "thin"

@@ -1,4 +1,5 @@
-//! UDP/9999 discovery, shared by both device families.
+//! UDP/9999 discovery, shared by both device families. (Matter-era
+//! devices answer on port 20002 instead: [`super::tdp`].)
 //!
 //! Send the encrypted `{"system":{"get_sysinfo":{}}}` (no length prefix)
 //! to port 9999; every Kasa device replies from port 9999 with one datagram
@@ -125,6 +126,9 @@ pub struct Discovered {
     pub id: String,
     pub class: Option<KasaClass>,
     pub sysinfo: SysInfo,
+    /// Found on port 20002: how to reach it (KLAP or TPAP). `None` for
+    /// the legacy IOT protocol on port 9999.
+    pub smart: Option<super::tdp::Scheme>,
 }
 
 /// Decrypts and parses one reply datagram. `None` for anything that isn't
@@ -145,6 +149,7 @@ pub fn parse_reply(address: Ipv4Addr, datagram: &[u8]) -> Option<Discovered> {
         id,
         class: classify(&sysinfo),
         sysinfo,
+        smart: None,
     })
 }
 

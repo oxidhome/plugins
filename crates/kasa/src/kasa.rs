@@ -2262,6 +2262,7 @@ fn parse_record(e: &Json) -> Option<Discovered> {
         id: e.get("id")?.as_str()?.to_string(),
         class: discovery::KasaClass::parse(e.get("class")?.as_str()?),
         sysinfo: SysInfo::parse(e.get("sysinfo")?),
+        smart: None,
     })
 }
 

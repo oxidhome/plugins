@@ -106,6 +106,10 @@ exceptions = [
   # Each entry is the crate and version constraint, and its specific allow
   # list
   #{ allow = ["Zlib"], crate = "adler32" },
+  # Constant-time primitives under the RustCrypto stack (KLAP/TPAP in the
+  # Kasa plugin). OSI-approved and FSF-Free; oxidhome/oxidhome allows
+  # BSD-3-Clause outright.
+  { allow = ["BSD-3-Clause"], crate = "subtle" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,

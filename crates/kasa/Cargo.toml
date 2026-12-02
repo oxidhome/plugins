@@ -16,8 +16,17 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+aes.workspace = true
 base64.workspace = true
+cbc.workspace = true
+ccm.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
 md-5.workspace = true
+p256.workspace = true
+pbkdf2.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 # The `streaming-plugin` world: WASI sockets and outgoing HTTP, gated
 # by the manifest's `[capabilities] network` rules.
 oxidhome-sdk = { workspace = true, features = ["streaming-plugin"] }
