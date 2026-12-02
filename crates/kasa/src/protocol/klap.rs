@@ -271,7 +271,7 @@ impl Session {
             return Err(KlapError::Short(body.len()));
         }
         let (sig, ct) = body.split_at(32);
-        if self.signature(seq, ct)[..] != *sig {
+        if !super::tpap::ct_eq(&self.signature(seq, ct), sig) {
             return Err(KlapError::Signature);
         }
         cbc::Decryptor::<Aes128>::new(&self.key.into(), &self.iv(seq).into())

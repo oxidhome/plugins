@@ -546,6 +546,8 @@ impl<H: Host, N: Net> Kasa<H, N> {
             }
             if p.ident.address != address {
                 p.ident.address.clone_from(&address);
+                // A session belongs to the host it was opened with.
+                p.session = None;
                 changed = true;
             }
             if let Some(fw) = d.sysinfo.sw_ver.as_deref().map(clip)
@@ -556,6 +558,10 @@ impl<H: Host, N: Net> Kasa<H, N> {
             }
             if live && p.smart != d.smart {
                 let was = p.protocol();
+                if d.smart.is_some() {
+                    // No KLAP/TPAP energy reads; an IOT reply restores it.
+                    p.features.emeter = false;
+                }
                 p.smart.clone_from(&d.smart);
                 p.session = None;
                 p.auth_retry_ms = 0;
@@ -564,8 +570,10 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 // An IOT reply carries state; a KLAP or TPAP one is read
                 // by a poll.
                 p.next_poll_ms = now;
-                let msg = format!("{}: now on {} (was {was})", p.ident.name, p.protocol());
-                self.log(Level::Info, &msg);
+                if was != p.protocol() {
+                    let msg = format!("{}: now on {} (was {was})", p.ident.name, p.protocol());
+                    self.log(Level::Info, &msg);
+                }
                 changed = true;
             }
         } else {
@@ -691,6 +699,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
         for (id, p) in &mut self.devices {
             if id != kasa_id && p.ident.address == address && !p.address_stale {
                 p.address_stale = true;
+                p.session = None;
                 moved.push(p.ident.name.clone());
             }
         }
@@ -884,30 +893,30 @@ impl<H: Host, N: Net> Kasa<H, N> {
 
     // ── Smart-home state ──────────────────────────────────────────────
 
-    fn apply_sysinfo(&mut self, kasa_id: &str, s: &SysInfo) {
+    /// KLAP/TPAP discovery only names the family: a plug that lists
+    /// outlets is a strip (EP40M), a switch that reports brightness a
+    /// dimmer. The main device keeps its id under the new role. Whether
+    /// the class changed.
+    fn promote(&mut self, kasa_id: &str, s: &SysInfo) -> bool {
         let Some(p) = self.devices.get_mut(kasa_id) else {
-            return;
+            return false;
         };
-        // KLAP/TPAP discovery only names the family: a plug that lists
-        // outlets is a strip (EP40M), a switch that reports brightness a
-        // dimmer. The main device keeps its id under the new role.
-        let promoted = match p.class {
-            KasaClass::Plug | KasaClass::Switch if !s.children.is_empty() => Some(KasaClass::Strip),
-            KasaClass::Plug | KasaClass::Switch if s.brightness.is_some() => {
-                Some(KasaClass::Dimmer)
-            }
-            _ => None,
+        let class = match p.class {
+            KasaClass::Plug | KasaClass::Switch if !s.children.is_empty() => KasaClass::Strip,
+            KasaClass::Plug | KasaClass::Switch if s.brightness.is_some() => KasaClass::Dimmer,
+            _ => return false,
         };
-        let mut reregister = false;
-        if let Some(class) = promoted {
-            let msg = format!("{}: is a {}", p.ident.name, class.as_str());
-            p.class = class;
-            p.ident.class = Some(class);
-            p.features.emeter &= emeter_capable(class);
-            p.relay_on = None;
-            reregister = true;
-            self.log(Level::Info, &msg);
-        }
+        let msg = format!("{}: is a {}", p.ident.name, class.as_str());
+        p.class = class;
+        p.ident.class = Some(class);
+        p.features.emeter &= emeter_capable(class);
+        p.relay_on = None;
+        self.log(Level::Info, &msg);
+        true
+    }
+
+    fn apply_sysinfo(&mut self, kasa_id: &str, s: &SysInfo) {
+        let mut reregister = self.promote(kasa_id, s);
         let Some(p) = self.devices.get_mut(kasa_id) else {
             return;
         };
@@ -915,13 +924,18 @@ impl<H: Host, N: Net> Kasa<H, N> {
         if p.class != KasaClass::Strip || !s.children.is_empty() {
             p.observed = true;
         }
-        // KLAP/TPAP discovery carries no name: the first read names the
-        // device (and a rename in the Kasa app follows).
-        if p.smart.is_some()
-            && let Some(alias) = s.alias.as_deref().map(clip)
+        // KLAP/TPAP discovery carries no name or firmware: reads fill
+        // them in (and follow a rename in the Kasa app or an update).
+        if let Some(alias) = s.alias.as_deref().map(clip)
             && alias != p.ident.name
         {
             p.ident.name = alias.to_string();
+            reregister = true;
+        }
+        if let Some(fw) = s.sw_ver.as_deref().map(clip)
+            && p.ident.firmware.as_deref() != Some(fw)
+        {
+            p.ident.firmware = Some(fw.to_string());
             reregister = true;
         }
         if s.led_off.is_some() && !p.features.led {
@@ -1111,6 +1125,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             self.mark_dirty();
             if let Some(p) = self.devices.get_mut(kasa_id) {
                 p.address_stale = true;
+                p.session = None;
                 let name = p.ident.name.clone();
                 self.log(
                     Level::Warn,
@@ -1926,10 +1941,18 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 cmd.capability, cmd.action
             ));
         };
+        // SMART brightness also turns the device on.
+        let turns_on = matches!(write, Write::Brightness(_));
         match self.smart_call(kasa_id, &req) {
             Ok(_) => {
                 self.remember_iot_state(kasa_id, role, &capability, &fields);
                 self.publish_confirmed(device, &capability, &fields);
+                if turns_on {
+                    if let Some(p) = self.devices.get_mut(kasa_id) {
+                        p.relay_on = Some(true);
+                    }
+                    self.publish_confirmed(device, cap::SWITCH, &switch_fields(true));
+                }
                 CommandResult::OkWithState(fields)
             }
             Err(Failure::NotSent(m)) => unavailable(m),
@@ -1937,7 +1960,8 @@ impl<H: Host, N: Net> Kasa<H, N> {
             Err(Failure::Device(e)) if e.is_invalid_request() => invalid(e.to_string()),
             Err(Failure::Device(e)) => unavailable(e.to_string()),
             Err(Failure::Sent(m)) => {
-                self.forget_switch_state(kasa_id, role, &capability);
+                let forget = if turns_on { cap::SWITCH } else { &capability };
+                self.forget_switch_state(kasa_id, role, forget);
                 CommandResult::Unknown(m)
             }
         }

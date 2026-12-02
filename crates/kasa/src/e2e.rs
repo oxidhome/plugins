@@ -2001,3 +2001,175 @@ fn a_device_on_both_protocols_stays_on_iot_until_it_fails() {
         k.host.logs
     );
 }
+
+#[test]
+fn tpap_relogin_rejected_after_expiry_backs_off() {
+    // Bound to the configured account; the password changes later.
+    let mut d = ep40m();
+    d.account = Some(("me@example.com".into(), "hunter2".into()));
+    let mut k = smart_discovered(&creds(), vec![(EP40M, d)]);
+    assert_eq!(k.net.smart[&EP40M].handshakes, 1);
+    let dev = k.net.smart.get_mut(&EP40M).unwrap();
+    dev.account = Some(("me@example.com".into(), "changed".into()));
+    dev.expire_session();
+    // The next poll's re-login is rejected once, and not retried within
+    // the backoff even though polls keep coming due.
+    for _ in 0..200 {
+        k.tick();
+        k.net.advance(1_000);
+    }
+    assert_eq!(k.net.smart[&EP40M].rejected, 1);
+    let pump = id(&k, "EP40MID/outlet-EP40MID00");
+    let r = k.execute_command(
+        &pump,
+        &cmd(
+            "c1",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(false))],
+        ),
+    );
+    assert!(
+        matches!(r, CommandResult::Err(Error::PermissionDenied(_))),
+        "{r:?}"
+    );
+    assert_eq!(k.net.smart[&EP40M].rejected, 1);
+    no_secrets_logged(&k);
+}
+
+#[test]
+fn smart_command_outcomes_follow_h5() {
+    let mut k = smart_discovered(&creds(), vec![(KS225, ks225())]);
+    let dev = id(&k, "KS225ID");
+    let set = |on| {
+        cmd(
+            "c",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(on))],
+        )
+    };
+    // Brightness turns the dimmer on: the switch state follows.
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c0",
+            cap::DIMMER,
+            "set",
+            vec![kv("level", Value::FloatVal(0.5))],
+        ),
+    );
+    assert!(matches!(r, CommandResult::OkWithState(_)), "{r:?}");
+    assert_eq!(last_bool(&k, &dev, cap::SWITCH, "state"), Some(true));
+    // A device error: invalid arguments vs anything else.
+    k.net.smart.get_mut(&KS225).unwrap().err_code = -1008;
+    assert!(matches!(
+        k.execute_command(&dev, &set(false)),
+        CommandResult::Err(Error::InvalidArgument(_))
+    ));
+    k.net.smart.get_mut(&KS225).unwrap().err_code = -1;
+    assert!(matches!(
+        k.execute_command(&dev, &set(false)),
+        CommandResult::Err(Error::Unavailable(_))
+    ));
+    k.net.smart.get_mut(&KS225).unwrap().err_code = 0;
+    // Lost in flight: unknown, the cached state is dropped (no toggle).
+    k.net.smart.get_mut(&KS225).unwrap().fail = Some(NetError::Sent("reset".into()));
+    assert!(matches!(
+        k.execute_command(&dev, &set(false)),
+        CommandResult::Unknown(_)
+    ));
+    // Not sent (connection refused before the login): err.
+    k.net.smart.get_mut(&KS225).unwrap().fail = Some(NetError::NotSent("refused".into()));
+    assert!(matches!(
+        k.execute_command(&dev, &set(false)),
+        CommandResult::Err(Error::Unavailable(_))
+    ));
+    k.net.smart.get_mut(&KS225).unwrap().fail = None;
+    let r = k.execute_command(&dev, &cmd("t", cap::SWITCH, "toggle", vec![]));
+    assert!(
+        matches!(&r, CommandResult::Err(Error::Unavailable(m)) if m.contains("unknown")),
+        "{r:?}"
+    );
+    // The status LED.
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "l",
+            &Ext::StatusLed.key(),
+            "set",
+            vec![kv("on", Value::BoolVal(false))],
+        ),
+    );
+    assert!(matches!(r, CommandResult::OkWithState(_)), "{r:?}");
+    assert_eq!(k.net.smart[&KS225].led_rule, "never");
+}
+
+#[test]
+fn tpap_device_bound_to_another_account_is_not_tried() {
+    let mut d = ep40m();
+    d.account = Some(("someone@else.com".into(), "x".into()));
+    let k = smart_discovered(&creds(), vec![(EP40M, d)]);
+    assert_eq!(
+        k.net.smart[&EP40M].rejected, 0,
+        "no login attempt was spent"
+    );
+    assert_eq!(k.net.smart[&EP40M].handshakes, 0);
+    assert!(
+        k.host
+            .logs
+            .iter()
+            .any(|(l, m)| *l == Level::Warn && m.contains("other than kasa_username"))
+    );
+}
+
+#[test]
+fn tpap_login_uses_the_email_spelling_the_device_is_bound_to() {
+    let mut d = ep40m();
+    d.account = Some(("me@example.com".into(), "hunter2".into()));
+    let cfg = [
+        ("kasa_username", Value::StringVal(" Me@Example.com".into())),
+        ("kasa_password", Value::StringVal("hunter2".into())),
+        (
+            "discovery_targets",
+            Value::StringVal("192.168.1.0/24".into()),
+        ),
+    ];
+    let k = smart_discovered(&cfg, vec![(EP40M, d)]);
+    assert_eq!(k.net.smart[&EP40M].handshakes, 1);
+    assert_eq!(k.net.smart[&EP40M].rejected, 0);
+}
+
+#[test]
+fn smart_devices_come_back_from_storage_without_discovery() {
+    let k = smart_discovered(&creds(), vec![(KS225, ks225())]);
+    let storage = k.host.storage.clone();
+    let mut net = FakeNet {
+        now_ms: 1_000,
+        ..FakeNet::default()
+    };
+    net.smart.insert(KS225, ks225());
+    let mut host = FakeHost::with_config(&creds());
+    host.config
+        .insert("discovery".into(), Value::BoolVal(false));
+    host.storage = storage;
+    let mut k = Kasa::new(host, net);
+    k.init();
+    for _ in 0..70 {
+        k.tick();
+        k.net.advance(500);
+    }
+    assert_eq!(k.net.udp_sent, []);
+    let dev = id(&k, "KS225ID");
+    assert_eq!(k.net.smart[&KS225].handshakes, 1, "polled over KLAP");
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(true))],
+        ),
+    );
+    assert!(matches!(r, CommandResult::OkWithState(_)), "{r:?}");
+}

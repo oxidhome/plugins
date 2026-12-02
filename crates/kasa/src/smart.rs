@@ -105,15 +105,19 @@ fn post(
     }
 }
 
+const BUDGET: &str = "tick budget used up; retried later";
+
+fn over<N: Net>(net: &N, target: &Target<'_>) -> bool {
+    target.deadline_ms.is_some_and(|d| net.monotonic_ms() >= d)
+}
+
 fn exchange<N: Net>(
     net: &mut N,
     target: &Target<'_>,
     req: &HttpRequest,
 ) -> Result<HttpResponse, NetError> {
-    if target.deadline_ms.is_some_and(|d| net.monotonic_ms() >= d) {
-        return Err(NetError::NotSent(
-            "tick budget used up; retried later".into(),
-        ));
+    if over(net, target) {
+        return Err(NetError::NotSent(BUDGET.into()));
     }
     net.http(req, SMART_TIMEOUT_MS)
 }
@@ -163,40 +167,36 @@ pub fn call<N: Net>(
     request: &Value,
 ) -> Result<Value, Failure> {
     let now = net.monotonic_ms();
-    let reused = session.as_ref().is_some_and(|s| now < s.expires_ms());
-    if !reused {
+    if session.as_ref().is_some_and(|s| now >= s.expires_ms()) {
         *session = None;
-        *session = Some(handshake(net, target)?);
     }
-    match send(net, target, session, request) {
-        Ok(v) => Ok(v),
-        Err(SendError::Fail(f)) => {
-            if matches!(f, Failure::Sent(_)) {
-                // Lost in flight: the session's state is unknown.
-                *session = None;
-            }
-            Err(f)
-        }
-        Err(SendError::Retry(Retry(why))) if reused => {
-            // The old session is gone (expired early, device rebooted):
-            // the command didn't run, so a new session may carry it.
+    loop {
+        let fresh = session.is_none();
+        if fresh {
             *session = Some(handshake(net, target)?);
-            match send(net, target, session, request) {
-                Ok(v) => Ok(v),
-                Err(SendError::Fail(f)) => Err(f),
-                Err(SendError::Retry(Retry(again))) => {
-                    *session = None;
-                    Err(Failure::NotSent(format!(
-                        "{why}; after a new handshake: {again}"
-                    )))
-                }
-            }
         }
-        Err(SendError::Retry(Retry(why))) => {
-            *session = None;
-            Err(Failure::NotSent(format!(
-                "a new session was refused: {why}"
-            )))
+        match send(net, target, session, request) {
+            Ok(v) => return Ok(v),
+            Err(SendError::Fail(f)) => {
+                if matches!(f, Failure::Sent(_)) {
+                    // Lost in flight: the session's state is unknown.
+                    *session = None;
+                }
+                return Err(f);
+            }
+            // Dropped before the next login, so a failed login leaves no
+            // session behind (and the caller's login backoff applies).
+            Err(SendError::Retry(Retry(why))) => {
+                *session = None;
+                if fresh {
+                    return Err(Failure::NotSent(format!(
+                        "a new session was refused: {why}"
+                    )));
+                }
+                // The old session is gone (expired early, the device
+                // rebooted): the command didn't run, so a new session may
+                // carry it, once.
+            }
         }
     }
 }
@@ -305,6 +305,27 @@ fn tpap_failure(what: &str, e: tpap::TpapError) -> Failure {
     }
 }
 
+/// The configured account for a device bound to one, with the email
+/// spelled as the device's `owner` hash has it (as configured, or
+/// lowercased). Refused when the hash names another account.
+fn bound_account<'a>(target: &Target<'a>) -> Result<(String, &'a str), Failure> {
+    let (user, pass) = target.account.ok_or_else(|| {
+        Failure::Auth(
+            "TPAP: the device is bound to a Kasa account; set kasa_username and kasa_password"
+                .into(),
+        )
+    })?;
+    let lower = user.trim().to_ascii_lowercase();
+    match &target.scheme.owner {
+        None => Ok((user.to_string(), pass)),
+        Some(o) if o.eq_ignore_ascii_case(&tdp::owner_of(user)) => Ok((user.to_string(), pass)),
+        Some(o) if o.eq_ignore_ascii_case(&tdp::owner_of(&lower)) => Ok((lower, pass)),
+        Some(_) => Err(Failure::Auth(
+            "TPAP: the device is bound to a Kasa account other than kasa_username".into(),
+        )),
+    }
+}
+
 fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Session, Failure> {
     let disc = json_step(net, target, &tpap::discover_request(), "TPAP discover")?;
     let disc = tpap::parse_discover(&disc).map_err(|e| tpap_failure("TPAP discover", e))?;
@@ -314,33 +335,16 @@ fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Sess
         ));
     }
     let passcode = tpap::Passcode::choose(&disc.pake).ok_or_else(|| {
-        Failure::NotSent(format!(
-            "TPAP: no supported passcode type in {:?}",
-            disc.pake
-        ))
+        let offered: Vec<i64> = disc.pake.iter().take(8).copied().collect();
+        Failure::NotSent(format!("TPAP: no supported passcode type in {offered:?}"))
     })?;
     // Checked before `pake_register`: a passcode the device can't take
-    // must not count toward its lockout.
+    // must not count toward its lockout. The account passcode is derived
+    // once `pake_register` names its `extra_crypt`.
     let default = match passcode {
-        tpap::Passcode::Default => Some(
-            tpap::default_passcode(&disc.mac)
-                .ok_or_else(|| Failure::NotSent("TPAP discover: no MAC".into()))?,
-        ),
-        tpap::Passcode::Account => {
-            let (user, _) = target.account.ok_or_else(|| {
-                Failure::Auth("TPAP: the device is bound to a Kasa account; set kasa_username and kasa_password".into())
-            })?;
-            if let Some(owner) = &target.scheme.owner
-                && !owner.eq_ignore_ascii_case(&tdp::owner_of(user))
-                && !owner.eq_ignore_ascii_case(&tdp::owner_of(&user.trim().to_ascii_lowercase()))
-            {
-                return Err(Failure::Auth(
-                    "TPAP: the device is bound to a Kasa account other than kasa_username".into(),
-                ));
-            }
-            // Derived once `pake_register` names its `extra_crypt`.
-            None
-        }
+        tpap::Passcode::Default => Ok(tpap::default_passcode(&disc.mac)
+            .ok_or_else(|| Failure::NotSent("TPAP discover: no MAC".into()))?),
+        tpap::Passcode::Account => Err(bound_account(target)?),
     };
     let mut user_random = [0u8; 32];
     net.random(&mut user_random);
@@ -351,9 +355,8 @@ fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Sess
         "TPAP pake_register",
     )?;
     let reg = tpap::parse_register(&reg).map_err(|e| tpap_failure("TPAP pake_register", e))?;
-    let secret = default.unwrap_or_else(|| {
-        let (user, pass) = target.account.unwrap_or_default();
-        tpap::account_passcode(reg.extra_crypt.as_ref(), user, pass, &disc.mac)
+    let secret = default.unwrap_or_else(|(user, pass)| {
+        tpap::account_passcode(reg.extra_crypt.as_ref(), &user, pass, &disc.mac)
     });
     let mut x = [0u8; 32];
     net.random(&mut x);
@@ -393,6 +396,11 @@ fn send<N: Net>(
 ) -> Result<Value, SendError> {
     let plain = request.to_string().into_bytes();
     let fail = |f| Err(SendError::Fail(f));
+    // Before a sequence number is used up, so a healthy session survives
+    // to the next tick.
+    if over(net, target) {
+        return fail(Failure::NotSent(BUDGET.into()));
+    }
     match session {
         Some(Session::Klap(s)) => {
             let (seq, body) = s.encrypt(&plain);

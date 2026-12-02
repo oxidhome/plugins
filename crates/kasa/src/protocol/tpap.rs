@@ -152,7 +152,9 @@ pub fn parse_discover(v: &Value) -> Result<Discover, TpapError> {
             .get("pake")
             .and_then(Value::as_array)
             .map_or_default(|a| a.iter().filter_map(Value::as_i64).collect()),
-        tls: get_i64(tpap, "tls").unwrap_or(0) != 0,
+        tls: tpap
+            .get("tls")
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_i64() != Some(0))),
         user_hash_type: get_i64(tpap, "user_hash_type")
             .or_else(|| get_i64(r, "user_hash_type"))
             .unwrap_or(0),
@@ -243,20 +245,22 @@ pub fn parse_register(v: &Value) -> Result<Register, TpapError> {
             .filter(|b| !b.is_empty())
             .ok_or(TpapError::Malformed(k))
     };
-    let iterations = get_u32(r, "iterations").unwrap_or(10_000);
-    if iterations == 0 || iterations > MAX_ITERATIONS {
-        return Err(TpapError::Unsupported(format!("{iterations} iterations")));
+    // Defaults only for absent fields: a value that is present but not
+    // what the plugin takes is refused before it costs a login attempt.
+    let iterations = match r.get("iterations") {
+        None => 10_000,
+        Some(_) => get_u32(r, "iterations")
+            .filter(|i| (1..=MAX_ITERATIONS).contains(i))
+            .ok_or_else(|| TpapError::Unsupported("that iteration count".into()))?,
+    };
+    let cipher_ok = r.get("encryption").is_none_or(|_| {
+        get_str(r, "encryption").is_some_and(|c| c.to_ascii_lowercase().replace('-', "_") == CIPHER)
+    });
+    if !cipher_ok {
+        return Err(TpapError::Unsupported("the device's cipher".into()));
     }
-    let cipher = get_str(r, "encryption")
-        .unwrap_or(CIPHER)
-        .to_ascii_lowercase()
-        .replace('-', "_");
-    if cipher != CIPHER {
-        return Err(TpapError::Unsupported(format!("cipher {cipher}")));
-    }
-    let suite = get_i64(r, "cipher_suites").unwrap_or(1);
-    if suite != 1 {
-        return Err(TpapError::Unsupported(format!("cipher suite {suite}")));
+    if r.get("cipher_suites").is_some() && get_i64(r, "cipher_suites") != Some(1) {
+        return Err(TpapError::Unsupported("the device's cipher suite".into()));
     }
     Ok(Register {
         salt: b64("dev_salt")?,
@@ -332,19 +336,24 @@ pub fn account_passcode(extra: Option<&Value>, user: &str, password: &str, mac: 
             };
             let salt = get_str(p, "sha_salt")
                 .and_then(|s| B64.decode(s).ok())
-                .map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
-            hex_lower(&Sha256::digest(
-                format!("{name}{salt}{password}").as_bytes(),
-            ))
+                .unwrap_or_default();
+            let mut h = Sha256::new();
+            h.update(name);
+            h.update(salt);
+            h.update(password);
+            hex_lower(&h.finalize())
         }
         _ => plain(),
     }
 }
 
 fn point(sec1: &[u8]) -> Result<ProjectivePoint, TpapError> {
+    // RFC 9383 section 3.3: an identity share aborts the protocol.
     AffinePoint::from_sec1_bytes(sec1)
+        .ok()
         .map(ProjectivePoint::from)
-        .map_err(|_| TpapError::Malformed("dev_share"))
+        .filter(|p| *p != ProjectivePoint::IDENTITY)
+        .ok_or(TpapError::Malformed("dev_share"))
 }
 
 fn sec1(p: &ProjectivePoint) -> Vec<u8> {
@@ -596,7 +605,7 @@ pub fn finish(proof: &Proof, v: &Value, now_ms: u64) -> Result<Session, TpapErro
     })
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -701,7 +710,7 @@ pub fn plaintext_error(body: &[u8]) -> Option<i64> {
         return None;
     }
     let v: Value = serde_json::from_slice(body).ok()?;
-    get_i64(&v, "error_code")
+    get_i64(&v, "error_code").filter(|c| *c != 0)
 }
 
 /// The session expired or was dropped: hand-shake again.
@@ -920,12 +929,30 @@ mod tests {
             parse_register(&slow),
             Err(TpapError::Unsupported(_))
         ));
+        for (k, v) in [
+            ("iterations", json!("many")),
+            ("encryption", json!(["aes_128_ccm"])),
+            ("cipher_suites", json!([2])),
+        ] {
+            let mut bad = reg.clone();
+            bad["result"][k] = v;
+            assert!(
+                matches!(parse_register(&bad), Err(TpapError::Unsupported(_))),
+                "{k}"
+            );
+        }
+        assert!(
+            parse_discover(&json!({"result":{"mac":"","tpap":{"pake":[0],"tls":true}}}))
+                .unwrap()
+                .tls
+        );
         assert!(matches!(
             parse_register(&json!({"error_code":-1501})),
             Err(TpapError::Rejected(_))
         ));
         assert_eq!(plaintext_error(br#"{"error_code":-40401}"#), Some(-40401));
         assert_eq!(plaintext_error(b"\x00\x00\x00\x01"), None);
+        assert_eq!(plaintext_error(br#"{"error_code":0}"#), None);
         assert!(is_session_error(9999) && !is_session_error(-1));
         assert_eq!(ds_path("abc"), "/stok=abc/ds");
     }
@@ -985,6 +1012,15 @@ mod tests {
         ));
         assert!(matches!(
             prove("pass", &reg, &[1; 32], &[0; 32]),
+            Err(TpapError::Malformed(_))
+        ));
+        // RFC 9383 section 3.3: an identity share aborts.
+        let identity = Register {
+            dev_share: vec![0],
+            ..reg
+        };
+        assert!(matches!(
+            prove("pass", &identity, &[1; 32], &[5; 32]),
             Err(TpapError::Malformed(_))
         ));
     }

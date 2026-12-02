@@ -126,11 +126,10 @@ pub fn control_child(child_id: &str, inner: &Value) -> Value {
 /// Not a JSON object, or a non-zero `error_code`.
 pub fn parse_reply(plain: &[u8]) -> Result<Value, SmartError> {
     let v: Value = serde_json::from_slice(plain).map_err(|_| SmartError::Malformed)?;
-    if !v.is_object() {
-        return Err(SmartError::Malformed);
-    }
+    // Only an explicit `error_code: 0` confirms a request.
+    let outer = get_i64(&v, "error_code").ok_or(SmartError::Malformed)?;
     for code in [
-        get_i64(&v, "error_code"),
+        Some(outer),
         v.pointer("/result/responseData/error_code")
             .and_then(Value::as_i64),
     ]
@@ -289,6 +288,11 @@ mod tests {
             Err(SmartError::Device(-1))
         );
         assert_eq!(parse_reply(b"[1]"), Err(SmartError::Malformed));
+        assert_eq!(
+            parse_reply(b"{}"),
+            Err(SmartError::Malformed),
+            "no confirmation"
+        );
         let list = json!({"error_code":0,"result":{"child_device_list":[
             {"device_id":"B","position":1,"nickname":"","device_on":false},
             {"device_id":"A","position":0,"nickname":"UG9uZA==","device_on":true},
