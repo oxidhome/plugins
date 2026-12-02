@@ -1340,7 +1340,7 @@ fn no_reopen_without_credentials() {
         k.tick();
     }
     assert_eq!(stream_opens(&k), 0);
-    assert!(k.host.pipes.is_empty());
+    assert_eq!(k.host.pipes.len(), 0, "no pipe taken");
     assert_eq!(stream_warnings(&k), 1);
 }
 
