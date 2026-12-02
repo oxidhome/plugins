@@ -15,6 +15,10 @@
 //!   (a call blocked inside the host is out of the watchdog's reach), and
 //!   the live stream's body reader, kept between calls, wakes the plugin
 //!   when data arrives.
+//! - KLAP and TPAP (plain HTTP on port 80) to Matter-era switches and
+//!   plugs through the same client, bodies capped like TCP 9999 frames.
+//! - Randomness from `wasi:random/random` (`getrandom`), for KLAP seeds
+//!   and SPAKE2+ secrets.
 //! - `host-media`: the import is wired, but the host answers
 //!   `unavailable` until Phase 9.
 //!
@@ -145,7 +149,6 @@ impl PipeSink for WasiPipe {
 pub struct WasiNet {
     udp: Option<DiscoverySocket>,
     start: Instant,
-    rng: u64,
 }
 
 impl Default for WasiNet {
@@ -153,7 +156,6 @@ impl Default for WasiNet {
         Self {
             udp: None,
             start: Instant::now(),
-            rng: 0,
         }
     }
 }
@@ -168,25 +170,6 @@ fn sent(e: impl std::fmt::Display) -> NetError {
 
 fn ms(d: u64) -> Duration {
     Duration::from_millis(d)
-}
-
-impl WasiNet {
-    fn next_random(&mut self) -> u64 {
-        if self.rng == 0 {
-            let t = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            // Truncation is fine for a seed.
-            #[allow(clippy::cast_possible_truncation)]
-            let seed = (t as u64) ^ (self.start.elapsed().as_nanos() as u64);
-            self.rng = seed | 1;
-        }
-        // xorshift64*: ids and jitter only, nothing security-relevant.
-        self.rng ^= self.rng >> 12;
-        self.rng ^= self.rng << 25;
-        self.rng ^= self.rng >> 27;
-        self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
 }
 
 impl Net for WasiNet {
@@ -299,21 +282,19 @@ impl Net for WasiNet {
     }
 
     fn https(&mut self, req: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, NetError> {
-        // Streamed even though the body is read whole: an error status is
-        // the answer (401 and 403 mean the credentials were refused), its
-        // body isn't needed, and failing to read it mustn't turn that
-        // answer into "maybe sent", as `send` would. The total timeout
-        // covers the head and `read_to_end`.
-        let mut resp = request(req, ms(timeout_ms))
-            .total_timeout(ms(timeout_ms))
-            .send_streaming()
-            .map_err(|e| net_error(&e))?;
-        let mut head = head(&resp);
-        if head.status < 400 {
-            // The head has arrived, so a failed body reached the camera.
-            head.body = resp.body().read_to_end(max_body(req)).map_err(sent)?;
-        }
-        Ok(head)
+        buffered(
+            request(req, ms(timeout_ms), true),
+            timeout_ms,
+            max_body(req),
+        )
+    }
+
+    fn http(&mut self, req: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, NetError> {
+        buffered(
+            request(req, ms(timeout_ms), false),
+            timeout_ms,
+            MAX_FRAME_BYTES,
+        )
     }
 
     fn https_stream(
@@ -323,7 +304,7 @@ impl Net for WasiNet {
     ) -> Result<(HttpResponse, Box<dyn ByteStream>), NetError> {
         // `timeout` bounds each gap in the endless body; the total timeout
         // covers everything up to the head.
-        let resp = request(req, ms(STREAM_IDLE_TIMEOUT_MS))
+        let resp = request(req, ms(STREAM_IDLE_TIMEOUT_MS), true)
             .total_timeout(ms(timeout_ms))
             .send_streaming()
             .map_err(|e| net_error(&e))?;
@@ -346,11 +327,30 @@ impl Net for WasiNet {
     }
 
     fn random(&mut self, buf: &mut [u8]) {
-        for chunk in buf.chunks_mut(8) {
-            let r = self.next_random().to_le_bytes();
-            chunk.copy_from_slice(&r[..chunk.len()]);
-        }
+        // `wasi:random/random`, which the host links for every world. A
+        // plugin that can't get secure randomness can't hand-shake: trap.
+        getrandom::fill(buf).expect("wasi:random failed");
     }
+}
+
+/// Sends `r` and reads the whole body, within `timeout_ms` overall.
+///
+/// Streamed even though the body is read whole: an error status is the
+/// answer (401 and 403 mean the credentials were refused, 403 that a KLAP
+/// or TPAP session expired), its body isn't needed, and failing to read it
+/// mustn't turn that answer into "maybe sent", as `send` would. The total
+/// timeout covers the head and `read_to_end`.
+fn buffered(r: http::Request, timeout_ms: u64, max: usize) -> Result<HttpResponse, NetError> {
+    let mut resp = r
+        .total_timeout(ms(timeout_ms))
+        .send_streaming()
+        .map_err(|e| net_error(&e))?;
+    let mut head = head(&resp);
+    if head.status < 400 {
+        // The head has arrived, so a failed body reached the device.
+        head.body = resp.body().read_to_end(max).map_err(sent)?;
+    }
+    Ok(head)
 }
 
 /// The largest body worth reading: a LINKIE2 reply or a snapshot.
@@ -362,13 +362,14 @@ fn max_body(req: &HttpRequest) -> usize {
     }
 }
 
-/// `req` for the SDK client. Redirects aren't followed: a camera doesn't
-/// send them, and a same-origin one would keep the credentials. The
-/// client drops the headers `wasi:http` refuses and sets
-/// `content-length`. The request's pin key, when set, goes to
+/// `req` for the SDK client, over HTTPS or plain HTTP. Redirects aren't
+/// followed: a device doesn't send them, and a same-origin one would keep
+/// the credentials. The client drops the headers `wasi:http` refuses and
+/// sets `content-length`. The request's pin key, when set, goes to
 /// `tls_pin_key`, so the host pins the certificate by device.
-fn request(req: &HttpRequest, timeout: Duration) -> http::Request {
-    let url = format!("https://{}:{}{}", req.host, req.port, req.path);
+fn request(req: &HttpRequest, timeout: Duration, tls: bool) -> http::Request {
+    let scheme = if tls { "https" } else { "http" };
+    let url = format!("{scheme}://{}:{}{}", req.host, req.port, req.path);
     let method = match req.method {
         Method::Get => http::Method::Get,
         Method::Post => http::Method::Post,
@@ -406,7 +407,7 @@ fn net_error(e: &http::Error) -> NetError {
             "{e}: the host refused the camera's certificate (not the one pinned at \
              first use, or not valid); a pin mismatch is in the host's audit log"
         ),
-        _ if e.is_denied() => format!("{e}: no granted network rule allows this camera port"),
+        _ if e.is_denied() => format!("{e}: no granted network rule allows this device port"),
         _ => e.to_string(),
     };
     if e.may_have_reached_server() {
@@ -500,7 +501,7 @@ mod tests {
             "uuid",
         );
         assert!(req.header("connection").is_some(), "{req:?}");
-        let built = format!("{:?}", request(&req, ms(1)));
+        let built = format!("{:?}", request(&req, ms(1), true));
         assert!(built.contains("\"authorization\""), "{built}");
         assert!(!built.contains("\"connection\""), "{built}");
         let url = format!("\"https://192.168.1.20:10443{}\"", linkie::LINKIE_PATH);
@@ -516,7 +517,7 @@ mod tests {
             crate::protocol::http::MAX_PIN_KEY_LEN,
             http::MAX_PIN_KEY_LEN
         );
-        let pinned = format!("{:?}", request(&req.pinned_to("8006AB"), ms(1)));
+        let pinned = format!("{:?}", request(&req.pinned_to("8006AB"), ms(1), true));
         assert!(
             pinned.contains("pin_key: Some(\"8006AB-10443\")"),
             "{pinned}"

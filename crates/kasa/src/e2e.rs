@@ -4,10 +4,11 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde_json::json;
 
-use crate::fake::{FakeCam, FakeHost, FakeIot, FakeNet};
+use crate::fake::{FakeCam, FakeHost, FakeIot, FakeNet, FakeSmart};
 use crate::kasa::{Kasa, STORAGE_KEY};
 use crate::mapping::{Ext, cap};
 use crate::platform::{LocalNetwork, NetError};
+use crate::protocol::tdp::Transport;
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_sdk::bindings::oxidhome::plugin::logging::Level;
 use oxidhome_sdk::bindings::oxidhome::plugin::types::{Error, KeyValue, Value};
@@ -79,8 +80,8 @@ fn cmd(id: &str, capability: &str, action: &str, args: Vec<KeyValue>) -> Command
 
 fn creds() -> Vec<(&'static str, Value)> {
     vec![
-        ("camera_username", Value::StringVal("me@example.com".into())),
-        ("camera_password", Value::StringVal("hunter2".into())),
+        ("kasa_username", Value::StringVal("me@example.com".into())),
+        ("kasa_password", Value::StringVal("hunter2".into())),
         (
             "discovery_targets",
             Value::StringVal("192.168.1.0/24".into()),
@@ -193,7 +194,8 @@ fn sweep_is_paced_and_finds_unicast_only_devices() {
         ),
     ];
     let k = discovered(&cfg, vec![(PLUG, plug())]);
-    assert_eq!(k.net.udp_sent.len(), 254);
+    // The IOT probe on 9999 and the TDP probe on 20002 to each host.
+    assert_eq!(k.net.udp_sent.len(), 2 * 254);
     assert!(k.net.udp_sent.iter().all(|a| !a.ip().is_broadcast()));
     assert_eq!(
         k.net.slept_ms,
@@ -320,7 +322,10 @@ fn subnet_broadcast_finds_devices_on_local_networks() {
     );
     assert_eq!(
         k.net.udp_sent,
-        [SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 255), 9999)]
+        [
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 255), 9999),
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 255), 20002)
+        ]
     );
     assert!(
         !k.host.logs.iter().any(|(l, _)| matches!(l, Level::Warn)),
@@ -361,13 +366,17 @@ fn subnet_broadcast_edges() {
         k
     };
     let b = |ip: [u8; 4]| SocketAddrV4::new(Ipv4Addr::from(ip), 9999);
+    let t = |ip: [u8; 4]| SocketAddrV4::new(Ipv4Addr::from(ip), 20002);
 
     let shared = run(
         &[],
         vec![net("192.168.0.0", 23), net("192.168.1.0", 24)],
         vec![],
     );
-    assert_eq!(shared.net.udp_sent, [b([192, 168, 1, 255])]);
+    assert_eq!(
+        shared.net.udp_sent,
+        [b([192, 168, 1, 255]), t([192, 168, 1, 255])]
+    );
     assert!(shared.device_id_of("PLUG1").is_some());
 
     let refused = run(
@@ -396,7 +405,7 @@ fn subnet_broadcast_edges() {
         vec![net("192.168.1.0", 25)],
         vec![],
     );
-    assert_eq!(swept.net.udp_sent.len(), 253);
+    assert_eq!(swept.net.udp_sent.len(), 2 * 253);
     assert!(!swept.net.udp_sent.contains(&b([192, 168, 1, 127])));
     assert!(swept.device_id_of("PLUG1").is_some());
 }
@@ -1058,9 +1067,7 @@ fn camera_without_credentials_is_registered_but_unavailable() {
         &cam_id,
         &cmd("r", &Ext::CameraControl.key(), "reboot", vec![]),
     );
-    assert!(
-        matches!(r, CommandResult::Err(Error::Unavailable(m)) if m.contains("camera_password"))
-    );
+    assert!(matches!(r, CommandResult::Err(Error::Unavailable(m)) if m.contains("kasa_password")));
 }
 
 #[test]
@@ -1734,4 +1741,263 @@ fn outlet_aliases_are_bounded() {
     let k = discovered(&[], vec![(STRIP, s)]);
     let (_, info) = k.host.device("STRIP/outlet-00").unwrap();
     assert!(info.name.len() <= 64, "{}", info.name.len());
+}
+
+// ── KLAP and TPAP ────────────────────────────────────────────────────────
+
+const KS225: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 30);
+const EP40M: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 31);
+
+/// A KS225 dimmer on KLAP v2, bound to the `creds()` account.
+fn ks225() -> FakeSmart {
+    let mut d = FakeSmart::new(
+        Transport::Klap { v2: true },
+        json!({ "device_id": "KS225ID", "device_model": "KS225(US)",
+            "device_type": "SMART.KASASWITCH", "mac": "AA-BB-CC-00-00-01" }),
+        json!({ "device_id": "KS225ID", "model": "KS225", "type": "SMART.KASASWITCH",
+            "mac": "AA-BB-CC-00-00-01", "fw_ver": "1.1.1", "hw_ver": "1.0",
+            "nickname": "SGFsbA==", "device_on": false, "brightness": 40 }),
+    );
+    d.account = Some(("me@example.com".into(), "hunter2".into()));
+    d
+}
+
+/// An unbound EP40M (two outlets) on TPAP: the MAC-derived passcode.
+fn ep40m() -> FakeSmart {
+    let mut d = FakeSmart::new(
+        Transport::Tpap,
+        json!({ "device_id": "EP40MID", "device_model": "EP40M(US)",
+            "device_type": "SMART.KASAPLUG", "mac": "AA-BB-CC-00-00-02" }),
+        json!({ "device_id": "EP40MID", "model": "EP40M", "type": "SMART.KASAPLUG",
+            "mac": "AA-BB-CC-00-00-02", "fw_ver": "1.4.0", "nickname": "UGF0aW8=",
+            "device_on": true, "child_num": 2 }),
+    );
+    d.children = vec![
+        json!({ "device_id": "EP40MID01", "position": 1, "nickname": "", "device_on": false }),
+        json!({ "device_id": "EP40MID00", "position": 0, "nickname": "UHVtcA==", "device_on": true }),
+    ];
+    d
+}
+
+fn smart_discovered(
+    cfg: &[(&str, Value)],
+    devices: Vec<(Ipv4Addr, FakeSmart)>,
+) -> Kasa<FakeHost, FakeNet> {
+    let mut net = FakeNet {
+        now_ms: 1_000,
+        unix_ms: 1_700_000_000_000,
+        ..FakeNet::default()
+    };
+    net.smart.extend(devices);
+    let mut k = Kasa::new(FakeHost::with_config(cfg), net);
+    k.init();
+    // Discovery, then the first poll (within one poll interval).
+    for _ in 0..70 {
+        k.tick();
+        k.net.advance(500);
+    }
+    k
+}
+
+fn last_bool(
+    k: &Kasa<FakeHost, FakeNet>,
+    device: &str,
+    capability: &str,
+    key: &str,
+) -> Option<bool> {
+    k.host
+        .events_for(device, capability)
+        .last()
+        .and_then(|e| match e.get(key) {
+            Some(Value::BoolVal(b)) => Some(*b),
+            _ => None,
+        })
+}
+
+fn no_secrets_logged(k: &Kasa<FakeHost, FakeNet>) {
+    for (_, m) in &k.host.logs {
+        assert!(!m.contains("hunter2"), "password in a log line: {m}");
+    }
+}
+
+#[test]
+fn klap_discovery_handshake_command_and_rehandshake() {
+    let mut k = smart_discovered(&creds(), vec![(KS225, ks225())]);
+    // Found on 20002 (alongside the 9999 probes) and read over KLAP.
+    assert!(k.net.udp_sent.iter().any(|a| a.port() == 20002));
+    let dev = id(&k, "KS225ID");
+    let caps = &k.host.device("KS225ID").unwrap().1.capabilities;
+    assert!(format!("{caps:?}").contains("Dimmer"), "{caps:?}");
+    assert_eq!(k.host.device("KS225ID").unwrap().1.name, "Hall");
+    assert_eq!(last_bool(&k, &dev, cap::SWITCH, "state"), Some(false));
+    assert_eq!(k.net.smart[&KS225].handshakes, 1);
+    // A command reuses the session.
+    let r = k.execute_command(&dev, &cmd("c1", cap::SWITCH, "toggle", vec![]));
+    assert_eq!(bool_field(&r, "state"), Some(true), "{r:?}");
+    assert_eq!(k.net.smart[&KS225].info["device_on"], json!(true));
+    assert_eq!(k.net.smart[&KS225].handshakes, 1);
+    // The device drops the session: HTTP 403, a new handshake, and the
+    // command goes through once.
+    k.net.smart.get_mut(&KS225).unwrap().expire_session();
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c2",
+            cap::DIMMER,
+            "set",
+            vec![kv("level", Value::FloatVal(0.8))],
+        ),
+    );
+    assert!(matches!(r, CommandResult::OkWithState(_)), "{r:?}");
+    let d = &k.net.smart[&KS225];
+    assert_eq!(d.handshakes, 2);
+    assert_eq!(d.info["brightness"], json!(80));
+    let writes = d
+        .requests
+        .iter()
+        .filter(|r| r["method"] == "set_device_info")
+        .count();
+    assert_eq!(writes, 2, "each command ran once");
+    // The transport survives a restart.
+    let rec = match k.host.storage.get("device/KS225ID") {
+        Some(Value::JsonVal(s)) => serde_json::from_str::<serde_json::Value>(s).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(rec["smart"]["transport"], json!("klap"));
+    no_secrets_logged(&k);
+}
+
+#[test]
+fn klap_device_bound_to_another_account_is_refused_without_retrying() {
+    let mut d = ks225();
+    d.account = Some(("someone@else.com".into(), "x".into()));
+    let mut k = smart_discovered(&creds(), vec![(KS225, d)]);
+    let dev = id(&k, "KS225ID");
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c1",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(true))],
+        ),
+    );
+    assert!(
+        matches!(&r, CommandResult::Err(Error::PermissionDenied(m)) if m.contains("next attempt")),
+        "{r:?}"
+    );
+    assert!(
+        k.host
+            .logs
+            .iter()
+            .any(|(l, m)| *l == Level::Warn && m.contains("kasa_username"))
+    );
+    no_secrets_logged(&k);
+}
+
+#[test]
+fn tpap_discovery_handshake_outlets_and_rehandshake() {
+    let mut k = smart_discovered(&[], vec![(EP40M, ep40m())]);
+    // The plug lists outlets: promoted to a strip with two outlets.
+    assert_eq!(k.net.smart[&EP40M].handshakes, 1);
+    let pump = id(&k, "EP40MID/outlet-EP40MID00");
+    let second = id(&k, "EP40MID/outlet-EP40MID01");
+    assert_eq!(
+        k.host.device("EP40MID/outlet-EP40MID00").unwrap().1.name,
+        "Pump"
+    );
+    assert_eq!(last_bool(&k, &pump, cap::SWITCH, "state"), Some(true));
+    assert_eq!(last_bool(&k, &second, cap::SWITCH, "state"), Some(false));
+    let r = k.execute_command(
+        &second,
+        &cmd(
+            "c1",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(true))],
+        ),
+    );
+    assert_eq!(bool_field(&r, "state"), Some(true), "{r:?}");
+    assert_eq!(k.net.smart[&EP40M].children[0]["device_on"], json!(true));
+    // Session gone on the device: a plaintext -40401, a new login, one write.
+    k.net.smart.get_mut(&EP40M).unwrap().expire_session();
+    let r = k.execute_command(&pump, &cmd("c2", cap::SWITCH, "toggle", vec![]));
+    assert_eq!(bool_field(&r, "state"), Some(false), "{r:?}");
+    let d = &k.net.smart[&EP40M];
+    assert_eq!(d.handshakes, 2);
+    assert_eq!(d.children[1]["device_on"], json!(false));
+    assert_eq!(
+        d.requests
+            .iter()
+            .filter(|r| r["method"] == "control_child")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn tpap_rejected_passcode_backs_off() {
+    // Bound to an account, with the wrong password configured.
+    let mut d = ep40m();
+    d.account = Some(("me@example.com".into(), "other".into()));
+    let mut k = smart_discovered(&creds(), vec![(EP40M, d)]);
+    assert_eq!(k.net.smart[&EP40M].rejected, 1);
+    // Polls keep coming due, but no new login is tried for 10 minutes.
+    for _ in 0..200 {
+        k.tick();
+        k.net.advance(1_000);
+    }
+    assert_eq!(k.net.smart[&EP40M].rejected, 1);
+    k.net.advance(600_000);
+    k.tick();
+    assert_eq!(k.net.smart[&EP40M].rejected, 2);
+    no_secrets_logged(&k);
+}
+
+#[test]
+fn a_device_on_both_protocols_stays_on_iot_until_it_fails() {
+    let mut iot = dimmer();
+    iot.sysinfo["mac"] = json!("AA:BB:CC:00:00:01");
+    let mut net = FakeNet {
+        now_ms: 1_000,
+        unix_ms: 1_700_000_000_000,
+        ..FakeNet::default()
+    };
+    net.iot.insert(KS225, iot);
+    net.smart.insert(KS225, ks225());
+    let mut k = Kasa::new(FakeHost::with_config(&creds()), net);
+    k.init();
+    for _ in 0..70 {
+        k.tick();
+        k.net.advance(500);
+    }
+    assert_eq!(k.net.http_count, 0, "IOT is used while it works");
+    assert!(k.device_id_of("KS225ID").is_none());
+    // Third-party Compatibility off: port 9999 closes (TCP and UDP).
+    k.net.iot.remove(&KS225);
+    for _ in 0..800 {
+        k.tick();
+        k.net.advance(500);
+    }
+    assert!(
+        k.host.logs.iter().any(|(_, m)| m.contains("now on KLAP")),
+        "{:?}",
+        k.host.logs
+    );
+    assert!(k.net.smart[&KS225].handshakes >= 1);
+    let dev = id(&k, "DIM1");
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c1",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(true))],
+        ),
+    );
+    assert!(
+        matches!(r, CommandResult::OkWithState(_)),
+        "{r:?} {:?}",
+        k.host.logs
+    );
 }

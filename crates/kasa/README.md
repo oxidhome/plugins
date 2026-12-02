@@ -1,11 +1,13 @@
 # TP-Link Kasa
 
 Local control of TP-Link Kasa plugs, wall switches, dimmers, bulbs, power strips and
-cameras. Devices are found with the Kasa UDP probe on port 9999 and adopted
+cameras. Devices are found with the Kasa UDP probes on ports 9999 and 20002 and adopted
 automatically. Plugs, switches and bulbs speak the legacy XOR-obfuscated JSON protocol on
-TCP 9999. Cameras are controlled over LINKIE2 (HTTPS 10443) and stream over HTTPS 19443.
-Nothing goes through the TP-Link cloud. Cameras still need the Kasa account email and
-password, because they use them to authenticate local requests.
+TCP 9999; newer switches and plugs speak SMART JSON over KLAP or TPAP on HTTP 80 (see
+[Protocols](#protocols)). Cameras are controlled over LINKIE2 (HTTPS 10443) and stream
+over HTTPS 19443. Nothing goes through the TP-Link cloud. Cameras, and KLAP/TPAP devices
+bound to a Kasa account, still need the account email and password, because they use
+them to authenticate local requests.
 
 This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypted-kasa-plugin).
 
@@ -16,7 +18,7 @@ This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypte
 > - **Works:** discovery by broadcast through the host's discovery socket (the
 >   `255.255.255.255` probe and the subnet broadcast of each local network the grant
 >   covers), with `discovery_targets` as a unicast fallback; TCP 9999 to smart-home
->   devices (polling, commands with H5 outcomes); and camera control and snapshots over
+>   devices and KLAP/TPAP over HTTP 80 (polling, commands with H5 outcomes); and camera control and snapshots over
 >   HTTPS (LINKIE2 on 10443, snapshots on 19443) through the SDK's HTTP client, with the host
 >   trusting each camera's self-signed certificate on first use and pinning it by the
 >   camera's device id, so the pin follows the camera to a new address. The host
@@ -41,9 +43,39 @@ This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypte
 | Bulbs | LB1xx, KL1xx (dimmable, color, variable color temperature) |
 | Power strips | HS300, KP303 (per-outlet on/off) |
 | Cameras | KD110, KC200, KC401, KC410S (pan/tilt), KC420WS (spotlight), EC71 |
+| KLAP/TPAP switches and plugs | KS205 (switch), KS225 (dimmer), EP40M (two outlets); KP115 and KS230 with Third-party Compatibility off |
 
-The plugin only supports devices that answer the legacy IOT protocol. Newer KLAP/SMART
-firmware (Tapo, and some recent Kasa hardware revisions) is not supported.
+Tapo devices, and KLAP/TPAP bulbs, hubs and cameras, are not supported.
+
+## Protocols
+
+| Protocol | Discovery | Transport | Devices |
+|---|---|---|---|
+| IOT | UDP 9999 | XOR-obfuscated JSON on TCP 9999 | the legacy families above |
+| KLAP v2 (v1 when the reply says `lv: 1`) | UDP 20002 (TDP) | SMART JSON, AES-128-CBC with a SHA-256 signature, on HTTP 80 | Matter-era KS205, KS225, EP40M on firmware 1.1.x; KP115 1.1.1 and KS230 with Third-party Compatibility off |
+| TPAP | UDP 20002 (TDP) | SMART JSON, AES-128-CCM, on HTTP 80 after a SPAKE2+ (RFC 9383, P-256) login | KS205 and EP40M on firmware 1.4.0 |
+
+Each discovery run sends both probes. The 20002 reply names the protocol
+(`mgt_encrypt_schm.encrypt_type`), and the plugin follows it: a device that answers
+both (KS230 1.1.4) stays on IOT while IOT polls work, and moves to KLAP or TPAP when they
+fail and discovery finds it on 20002 (the same device by MAC, so it keeps its local id).
+An IOT reply moves it back.
+
+- **Login.** KLAP proves the credentials by hash; the plugin checks the device's
+  handshake-1 proof locally against the configured account (and its email lowercased),
+  then the factory defaults, so nothing is sent for a credential that doesn't match.
+  TPAP uses the MAC-derived default passcode on unbound devices (`pake` 0) and the
+  account on bound ones (`pake` 2, with the `extra_crypt` transforms the device asks
+  for); a device whose `owner` hash doesn't match `kasa_username` is not tried.
+- **Sessions** live in memory, reused until the device's timeout (less a minute). An
+  expired session (KLAP HTTP 403, a TPAP session `error_code`) gets one new login and
+  the request is sent once more; it hadn't run.
+- **Rejected logins** are not retried for 10 minutes, doubling to 6 hours: TPAP devices
+  lock out after 15 wrong passcodes.
+- **State.** `get_device_info`, `get_led_info` and, for devices with outlets,
+  `get_child_device_list` are mapped onto the same model as IOT. A plug that lists
+  outlets becomes a strip, a switch that reports brightness a dimmer. Nicknames
+  (base64) name the devices on the first read.
 
 Power strips were not modeled in the Scrypted plugin. Here each outlet uses the
 documented `context.child_ids` addressing, with the child id exactly as the strip
@@ -105,6 +137,9 @@ TCP exchange:
 | The connection couldn't be made | `err(unavailable)`; nothing reached the device |
 | The device returned `err_code` ≠ 0 | `err(unavailable)`, or `err(invalid-argument)` for `-3` |
 | The request was sent but no usable reply came back | `unknown`; the cached on/off is dropped, so a `toggle` waits for the next read |
+| KLAP/TPAP: a login step failed | `err(unavailable)`; the command only goes out after the login |
+| KLAP/TPAP: the login was rejected, or is held back after a rejection | `err(permission-denied)` |
+| KLAP/TPAP: the device returned `error_code` ≠ 0 | `err(invalid-argument)` for `-1008` and `-1002`, else `err(unavailable)` |
 
 **Camera commands** first answer `accepted`. On the next `tick` (within about a second
 when idle; later while another call holds the instance) the plugin makes the call and reports the result with `complete-command`:
@@ -130,8 +165,8 @@ watchdog. Queued commands and due polls that don't fit wait for the next tick, i
 | `discovery_targets` | string | empty | Fallback for devices broadcast doesn't reach: comma-separated addresses, or /24-or-narrower networks, to probe one by one, 3 ms apart. Some cameras (KC420WS) ignore broadcast but answer unicast, and devices on another VLAN never hear it. A single address works as a manual add. At most 1,024 hosts per run; past that, the rest are skipped and a warning is logged at start. |
 | `discovery_interval_s` | int | 300 | Seconds between discovery runs; 0 runs it only at start; minimum 60. |
 | `poll_interval_s` | int | 30 | State poll interval per device; minimum 5. |
-| `camera_username` | string | empty | Kasa account email. |
-| `camera_password` | secret | none | Kasa account password. Without it, cameras are registered, but their commands return `unavailable` and they are not polled. |
+| `kasa_username` | string | empty | Kasa account email (at most 512 bytes). |
+| `kasa_password` | secret | none | Kasa account password (at most 512 bytes). Without it, cameras are registered, but their commands return `unavailable` and they are not polled; KLAP/TPAP devices bound to the account are registered, but their polls and commands are refused with `permission-denied`. Unbound KLAP/TPAP devices and legacy IOT devices don't need it. |
 | `camera_motion` | bool | `false` | Poll each camera's motion state once a second. |
 
 Adopted devices are remembered in plugin storage: an index (`devices`) and one small
@@ -158,7 +193,12 @@ reuse), nothing more is sent there until discovery finds the device again.
     this way (`hidden-local-network` in `oxidhome plugin grant`, `hidden_local_networks`
     in the API), and the host logs a warning when the plugin first asks for its
     networks.
+  - UDP `255.255.255.255:20002` and UDP 20002 on the private ranges: the same for the
+    TDP probe that KLAP and TPAP devices answer.
   - TCP 9999: plugs, switches and bulbs.
+  - TCP 80: KLAP and TPAP. Plain HTTP (the host's `tcp` rules cover it); the payload is
+    encrypted with the session key the login derives. No observed device offers HTTPS
+    (`is_support_https`); one that asks for it is skipped.
   - HTTPS 10443: camera control.
   - HTTPS 19443: stream and snapshots.
 
@@ -205,6 +245,13 @@ reuse), nothing more is sent there until discovery finds the device again.
   sees the real one again, and on a port pinned to the attacker until the owner resets
   that pin. Turn `discovery` off once cameras are adopted to freeze the device list and
   their addresses.
+- KLAP and TPAP never send the password. KLAP sends a hash of it only after the device
+  proved it knows the same hash. TPAP is a PAKE, but the client sends its confirmation
+  first, so a LAN host answering as a bound TPAP device (at its address, or as a new
+  device on discovery) gets one transcript to brute-force the password offline, at a
+  PBKDF2 cost it picks. The owner-hash check limits that to devices that claim the
+  configured account. Session keys and tokens live in memory only and are kept out of
+  logs and `Debug` output.
 - The IOT protocol has no authentication. Anyone on the LAN can switch these devices,
   and the plugin adds no protection.
 - Every device reply is untrusted:
@@ -321,14 +368,24 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
   `emeter` calls.
 - Integration tests against `oxidhome-test-host`, which loads `streaming-plugin`
   components.
+- KLAP/TPAP gaps:
+  - TPAP over TLS (`tls` ≠ 0) and the `shared_token` passcode (`pake` 3): no observed
+    Kasa device needs them; such a device is logged and skipped. TLS would pin the
+    certificate per device like cameras (`tls_pin_key`).
+  - HTTPS-only devices (`is_support_https`), KLAP/TPAP bulbs, hubs and cameras, and
+    energy meters (`get_energy_usage`): not modeled.
+  - KLAP v1 and the TPAP `extra_crypt` transforms are tested against known answers
+    only, not hardware.
+  - A device that answers the 9999 probe but refuses TCP 9999 would flip between IOT
+    and KLAP on each discovery run; observed firmware closes both together.
+  - Batch the poll's reads into one `multipleRequest`.
 - Review round 3 follow-ups:
   - bound the camera command queue by the host's pending-command limit (64, 5 min expiry)
     and check a job's age before sending it;
   - schedule motion reads fairly with ordinary polls, and settle expired motion holds
     outside the network budget;
   - escape `/` in device ids so a physical id can't collide with a generated child id;
-  - promote a device to `Strip` when a later reply lists children;
-  - keep a stored device whose re-registration the host refuses at restore in the index
+    - keep a stored device whose re-registration the host refuses at restore in the index
     until it is explicitly retired;
   - track bulb brightness separately from power, so a confirmed `dimmer::set` before
     the first read is kept.
@@ -345,8 +402,9 @@ Layout:
 
 | Path | Contents |
 |---|---|
-| `src/protocol/` | Pure protocol, no I/O, with known-answer tests: `cipher` (XOR autokey), `iot` (framing, requests, sysinfo, light, emeter, energy history), `discovery` (probe, reply walk, classification, sweep), `http` (auth encodings), `linkie` (LINKIE2 requests and responses), `camera` (LED, spotlight, siren, privacy, PTZ, motion, reboot, snapshot), `multipart` (stream parser, SPS/PPS), `rtp` (H.264 FU-A, PCMU, sender reports), `talk` (talkback framing). |
+| `src/protocol/` | Pure protocol, no I/O, with known-answer tests: `cipher` (XOR autokey), `iot` (framing, requests, sysinfo, light, emeter, energy history), `discovery` (probe, reply walk, classification, sweep), `tdp` (UDP 20002 probe and replies), `klap` (handshake, session framing), `tpap` (SPAKE2+, AES-CCM framing), `smart` (SMART requests and replies), `http` (auth encodings), `linkie` (LINKIE2 requests and responses), `camera` (LED, spotlight, siren, privacy, PTZ, motion, reboot, snapshot), `multipart` (stream parser, SPS/PPS), `rtp` (H.264 FU-A, PCMU, sender reports), `talk` (talkback framing). |
 | `src/kasa.rs` | Plugin logic over `Host` + `Net`. |
+| `src/smart.rs` | One KLAP or TPAP request over `Net`: login, session reuse, one retry on expiry. |
 | `src/mapping.rs` | Device and capability mapping. |
 | `src/media.rs` | Stream session: multipart → RTP → pipes. |
 | `src/wasm.rs` | Component exports through `oxidhome-sdk` (`streaming_plugin!`), and `Host`/`Net` over the SDK host calls, `host-media`, `std::net` (TCP), the discovery socket and the SDK's HTTP client. |
@@ -358,6 +416,7 @@ Layout:
 Protocol knowledge comes from:
 
 - the Scrypted Kasa plugin and its `docs/PROTOCOL.md`;
-- [python-kasa](https://github.com/python-kasa/python-kasa), for the IOT protocol and
-  strip child addressing;
+- [python-kasa](https://github.com/python-kasa/python-kasa), for the IOT protocol,
+  strip child addressing, KLAP and UDP 20002 discovery;
+- RFC 9383 (SPAKE2+), whose P-256 test vectors check the TPAP core;
 - the softScheck TP-Link Smart Home protocol write-up, for the XOR cipher.

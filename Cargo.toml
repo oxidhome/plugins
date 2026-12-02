@@ -66,6 +66,9 @@ p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 sha1 = "0.11"
 sha2 = "0.11"
+# crates/kasa: KLAP seeds and SPAKE2+ scalars (`wasi:random` in the
+# component).
+getrandom = "0.4"
 
 [profile.release]
 lto = "thin"

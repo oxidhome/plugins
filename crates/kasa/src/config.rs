@@ -21,10 +21,11 @@ pub struct Config {
     pub discovery_interval_ms: u64,
     /// State poll cadence for plugs, switches, bulbs and camera controls.
     pub poll_interval_ms: u64,
-    /// Kasa account email (camera control and stream auth).
-    pub camera_username: Option<String>,
+    /// Kasa account email: camera control and stream auth, and the KLAP or
+    /// TPAP login of devices bound to the account.
+    pub kasa_username: Option<String>,
     /// Kasa account password (`type = "secret"`).
-    pub camera_password: Option<String>,
+    pub kasa_password: Option<String>,
     /// Poll the camera's own motion detection once a second.
     pub camera_motion: bool,
     /// Config problems, logged once at init.
@@ -39,8 +40,8 @@ impl Default for Config {
             sweep: Vec::new(),
             discovery_interval_ms: 300_000,
             poll_interval_ms: 30_000,
-            camera_username: None,
-            camera_password: None,
+            kasa_username: None,
+            kasa_password: None,
             camera_motion: false,
             warnings: Vec::new(),
         }
@@ -102,18 +103,18 @@ impl Config {
                 "config discovery_targets: more than {MAX_SWEEP_HOSTS} hosts; each sweep stops at {last}"
             ));
         }
-        c.camera_username = credential(get("camera_username"), "camera_username", &mut w);
-        c.camera_password = credential(get("camera_password"), "camera_password", &mut w);
+        c.kasa_username = credential(get("kasa_username"), "kasa_username", &mut w);
+        c.kasa_password = credential(get("kasa_password"), "kasa_password", &mut w);
         c.warnings = w;
         c
     }
 
-    /// Both camera credentials, when set.
+    /// The Kasa account, when both halves are set.
     #[must_use]
-    pub fn camera_credentials(&self) -> Option<(&str, &str)> {
+    pub fn credentials(&self) -> Option<(&str, &str)> {
         Some((
-            self.camera_username.as_deref()?,
-            self.camera_password.as_deref()?,
+            self.kasa_username.as_deref()?,
+            self.kasa_password.as_deref()?,
         ))
     }
 
@@ -183,7 +184,7 @@ mod tests {
         assert!(c.discovery && c.broadcast && !c.camera_motion);
         assert_eq!(c.poll_interval_ms, 30_000);
         assert_eq!(c.discovery_interval_ms, 300_000);
-        assert_eq!(c.camera_credentials(), None);
+        assert_eq!(c.credentials(), None);
         assert_eq!(c.warnings, Vec::<String>::new());
     }
 
@@ -196,8 +197,8 @@ mod tests {
                 "discovery_targets",
                 Value::StringVal("192.168.1.0/24, 10.0.0.7,bad,10.0.0.0/16".into()),
             ),
-            ("camera_username", Value::StringVal("me@example.com".into())),
-            ("camera_password", Value::StringVal("pw".into())),
+            ("kasa_username", Value::StringVal("me@example.com".into())),
+            ("kasa_password", Value::StringVal("pw".into())),
             ("camera_motion", Value::BoolVal(true)),
             ("discovery", Value::StringVal("yes".into())),
         ]);
@@ -207,7 +208,7 @@ mod tests {
         assert!(c.in_sweep(Ipv4Addr::new(192, 168, 1, 9)));
         assert!(c.in_sweep(Ipv4Addr::new(10, 0, 0, 7)));
         assert!(!c.in_sweep(Ipv4Addr::new(10, 0, 0, 8)));
-        assert_eq!(c.camera_credentials(), Some(("me@example.com", "pw")));
+        assert_eq!(c.credentials(), Some(("me@example.com", "pw")));
         assert!(c.camera_motion);
         assert!(c.discovery, "a mistyped value keeps the default");
         assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
@@ -215,16 +216,16 @@ mod tests {
         assert_eq!(short.discovery_interval_ms, 60_000);
         let bad = load(&[
             ("poll_interval_s", Value::StringVal("x".into())),
-            ("camera_username", Value::IntVal(1)),
-            ("camera_password", Value::StringVal(String::new())),
+            ("kasa_username", Value::IntVal(1)),
+            ("kasa_password", Value::StringVal(String::new())),
         ]);
         assert_eq!(bad.warnings.len(), 2);
-        assert_eq!(bad.camera_password, None);
+        assert_eq!(bad.kasa_password, None);
         let long = load(&[(
-            "camera_username",
+            "kasa_username",
             Value::StringVal("u".repeat(MAX_CREDENTIAL_BYTES + 1)),
         )]);
-        assert_eq!(long.camera_username, None);
+        assert_eq!(long.kasa_username, None);
         assert_eq!(long.warnings.len(), 1);
         assert!(!long.warnings[0].contains("uuu"), "{:?}", long.warnings);
         // Five /24s exceed one sweep's host cap: said once, at load.

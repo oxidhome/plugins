@@ -5,11 +5,12 @@ id = "oxidhome.kasa"
 name = "TP-Link Kasa"
 version = "0.1.0"
 authors = ["The OxidHome Contributors"]
-description = "TP-Link Kasa plugs, switches, dimmers, bulbs, power strips and cameras on the local network."
+description = "TP-Link Kasa plugs, switches, dimmers, bulbs, power strips and cameras on the local network, including KLAP and TPAP firmware."
 source = "https://github.com/oxidhome/plugins/tree/main/crates/kasa"
 license = "MIT OR Apache-2.0"
 keywords = ["kasa", "tp-link", "plug", "bulb", "camera"]
-# Sockets (TCP/UDP 9999), the discovery socket, and HTTPS to cameras;
+# Sockets (TCP/UDP 9999), the discovery socket (9999 and 20002), HTTP to
+# KLAP/TPAP devices and HTTPS to cameras;
 # see README.md, "Platform gaps", for what the host still lacks.
 world = "streaming-plugin"
 # Version of the pinned `oxidhome-sdk` crate (`cargo pkgid oxidhome-sdk`).
@@ -36,7 +37,11 @@ tick_interval_ms = 1000
 #   naming it), and the private ranges for the replies, the subnet
 #   broadcast of each local network the grant covers whole, and the
 #   unicast `discovery_targets`.
+# - UDP 20002: the same for TP-Link's TDP probe, which KLAP and TPAP
+#   devices (KS205, KS225, EP40M, newer KP115) answer instead of 9999.
 # - TCP 9999: plugs, switches, dimmers, bulbs and strips.
+# - TCP 80: KLAP and TPAP (plain HTTP; the payload is encrypted with a
+#   session key the login derives).
 # - HTTPS 10443: camera control (LINKIE2); HTTPS 19443: snapshots and
 #   the live stream. Cameras use self-signed certificates, which the host
 #   trusts on first use and pins per camera (device id and port).
@@ -49,6 +54,13 @@ network = [
   "tcp://10.0.0.0/8:9999",
   "tcp://172.16.0.0/12:9999",
   "tcp://192.168.0.0/16:9999",
+  "udp://255.255.255.255:20002",
+  "udp://10.0.0.0/8:20002",
+  "udp://172.16.0.0/12:20002",
+  "udp://192.168.0.0/16:20002",
+  "tcp://10.0.0.0/8:80",
+  "tcp://172.16.0.0/12:80",
+  "tcp://192.168.0.0/16:80",
   "https://10.0.0.0/8:10443",
   "https://172.16.0.0/12:10443",
   "https://192.168.0.0/16:10443",
@@ -79,7 +91,7 @@ declares_devices = [
 [config.discovery]
 type = "bool"
 default = true
-description = "Find devices with the UDP probe on port 9999: broadcast, plus discovery_targets."
+description = "Find devices with the UDP probes on ports 9999 and 20002: broadcast, plus discovery_targets."
 
 [config.discovery_broadcast]
 type = "bool"
@@ -105,15 +117,15 @@ min = 5
 max = 3600
 description = "Seconds between state polls of each device."
 
-[config.camera_username]
+[config.kasa_username]
 type = "string"
 default = ""
-description = "Kasa account email. Cameras authenticate local requests with the cloud account."
+description = "Kasa account email. Cameras, and KLAP/TPAP switches and plugs bound to the account, authenticate local requests with it."
 
-[config.camera_password]
+[config.kasa_password]
 type = "secret"
 required = false
-description = "Kasa account password. Needed for camera control, snapshots and video; plugs and bulbs work without it."
+description = "Kasa account password. Needed for cameras and for KLAP/TPAP devices bound to the account; legacy plugs and bulbs work without it."
 
 [config.camera_motion]
 type = "bool"

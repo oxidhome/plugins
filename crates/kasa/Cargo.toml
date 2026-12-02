@@ -20,6 +20,7 @@ aes.workspace = true
 base64.workspace = true
 cbc.workspace = true
 ccm.workspace = true
+getrandom.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 md-5.workspace = true

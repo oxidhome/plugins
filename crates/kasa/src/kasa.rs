@@ -4,10 +4,10 @@
 //!
 //! Command outcomes (ADR-0003):
 //!
-//! - Smart-home devices answer within one short TCP exchange, so their
-//!   commands run inline: success is `ok-with-state`; a failure before
-//!   anything was sent is `err`; a request that went out without a usable
-//!   reply is `unknown`.
+//! - Smart-home devices answer within one short TCP exchange (or a few
+//!   HTTP ones for KLAP and TPAP), so their commands run inline: success
+//!   is `ok-with-state`; a failure before anything was sent is `err`; a
+//!   request that went out without a usable reply is `unknown`.
 //! - Camera calls go over HTTPS to a camera that must be called serially
 //!   and can take several seconds (connect, TLS, a slow answer). They
 //!   answer `accepted` and run on the next `tick`, which reports the
@@ -34,6 +34,9 @@ use crate::protocol::iot::{
 };
 use crate::protocol::linkie::{self, LinkieError, LinkieRequest, err};
 use crate::protocol::multipart;
+use crate::protocol::smart as smart_json;
+use crate::protocol::tdp::{self, Scheme};
+use crate::smart::{self, Failure};
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_sdk::bindings::oxidhome::plugin::logging::Level;
 use oxidhome_sdk::bindings::oxidhome::plugin::types::{Error, KeyValue, Value};
@@ -72,6 +75,12 @@ pub const MAX_ID_LEN: usize = 64;
 pub const MAX_REPLIES_PER_TICK: usize = 64;
 /// Energy history refresh cadence (it takes three requests and moves slowly).
 pub const ENERGY_HISTORY_MS: u64 = 3_600_000;
+/// First wait after a KLAP or TPAP device rejects the login; it doubles
+/// up to [`MAX_AUTH_BACKOFF_MS`]. TPAP devices lock out after 15 wrong
+/// passcodes, so a rejected one is never retried right away.
+pub const AUTH_BACKOFF_MS: u64 = 600_000;
+/// Longest wait between logins a device keeps rejecting.
+pub const MAX_AUTH_BACKOFF_MS: u64 = 6 * 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Registered {
@@ -116,6 +125,14 @@ struct Physical {
     /// sent there until discovery finds this device again.
     address_stale: bool,
     cam: CameraState,
+    /// Found on port 20002: reached over KLAP or TPAP. `None`: the
+    /// legacy IOT protocol on TCP 9999.
+    smart: Option<Scheme>,
+    /// The live KLAP or TPAP session (memory only).
+    session: Option<smart::Session>,
+    /// No new login before this, after a rejected one.
+    auth_retry_ms: u64,
+    auth_backoff_ms: u64,
 }
 
 impl Physical {
@@ -137,6 +154,13 @@ impl Physical {
 
     fn main_role(&self) -> Role {
         main_role(self.class, self.color, self.temp)
+    }
+
+    fn protocol(&self) -> &'static str {
+        self.smart.as_ref().map_or("IOT", |s| match s.transport {
+            tdp::Transport::Klap { .. } => "KLAP",
+            tdp::Transport::Tpap => "TPAP",
+        })
     }
 }
 
@@ -189,7 +213,7 @@ impl std::fmt::Display for CamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CamError::NoCredentials => {
-                f.write_str("camera_username / camera_password are not configured")
+                f.write_str("kasa_username / kasa_password are not configured")
             }
             CamError::NoAddress => f.write_str("camera has no usable address"),
             CamError::Net(e) => write!(f, "{e}"),
@@ -481,6 +505,18 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .flatten()
             .map(|id| Discovered { id, ..d.clone() });
         let d = by_mac.as_ref().unwrap_or(d);
+        // A device that answers both protocols (KS230) stays on IOT while
+        // that works; its KLAP or TPAP reply only takes over when IOT polls
+        // fail (the Third-party Compatibility toggle closes port 9999).
+        if live
+            && d.smart.is_some()
+            && self
+                .devices
+                .get(&d.id)
+                .is_some_and(|p| p.smart.is_none() && !p.unreachable)
+        {
+            return;
+        }
         // Whoever answers here, the address no longer belongs to another
         // adopted device; checked before any admission rule.
         if live && !d.id.is_empty() {
@@ -518,6 +554,20 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 p.ident.firmware = Some(fw.to_string());
                 changed = true;
             }
+            if live && p.smart != d.smart {
+                let was = p.protocol();
+                p.smart.clone_from(&d.smart);
+                p.session = None;
+                p.auth_retry_ms = 0;
+                p.auth_backoff_ms = 0;
+                p.unreachable = false;
+                // An IOT reply carries state; a KLAP or TPAP one is read
+                // by a poll.
+                p.next_poll_ms = now;
+                let msg = format!("{}: now on {} (was {was})", p.ident.name, p.protocol());
+                self.log(Level::Info, &msg);
+                changed = true;
+            }
         } else {
             let p = self.new_physical(d, class, live, now);
             self.log(
@@ -537,7 +587,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             self.devices.remove(&d.id);
             return;
         }
-        if live && class != KasaClass::Camera {
+        if live && class != KasaClass::Camera && d.smart.is_none() {
             self.apply_sysinfo(&d.id, &d.sysinfo);
         }
         if changed {
@@ -577,7 +627,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
         self.retire_outlets(kasa_id);
     }
 
-    /// Removes outlets the strip no longer reports, on the host and here.
+    /// Removes outlets the strip no longer reports, and the power sensor of
+    /// a device that no longer has one (a plug promoted to a strip), on
+    /// the host and here.
     fn retire_outlets(&mut self, kasa_id: &str) {
         let Some(p) = self.devices.get(kasa_id) else {
             return;
@@ -587,6 +639,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .iter()
             .filter(|(_, r)| match &r.role {
                 Role::Outlet { child_id } => !p.children.iter().any(|c| &c.id == child_id),
+                Role::Power => {
+                    !(p.features.emeter && matches!(p.main_role(), Role::Relay | Role::Dimmer))
+                }
                 _ => false,
             })
             .map(|(local, r)| (local.clone(), r.device_id.clone()))
@@ -607,7 +662,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
 
     /// The id of the device adopted under `d`'s MAC, when `d` names a
     /// different, unknown id. Only a device whose id *is* its stored MAC
-    /// (adopted without a deviceId) qualifies.
+    /// (adopted without a deviceId) qualifies, or either side is KLAP/TPAP:
+    /// a device that answers both protocols may name itself differently
+    /// on each.
     fn mac_adopted(&self, d: &Discovered) -> Option<String> {
         if self.devices.contains_key(&d.id) {
             return None;
@@ -618,7 +675,12 @@ impl<H: Host, N: Net> Kasa<H, N> {
         }
         self.devices
             .iter()
-            .find(|(id, p)| p.ident.mac.as_deref() == Some(id.as_str()) && norm_mac(id) == mac)
+            .find(|(id, p)| {
+                p.ident.mac.as_deref().is_some_and(|m| norm_mac(m) == mac)
+                    && (p.ident.mac.as_deref() == Some(id.as_str())
+                        || p.smart.is_some()
+                        || d.smart.is_some())
+            })
             .map(|(id, _)| id.clone())
     }
 
@@ -687,12 +749,12 @@ impl<H: Host, N: Net> Kasa<H, N> {
             registered: BTreeMap::new(),
             relay_on: None,
             light: None,
-            // A smart-home device found live was just read; cameras
-            // (whose discovery reply carries no state) and persisted
-            // devices poll soon, spread out so a restart doesn't hit
+            // A smart-home device found live on port 9999 was just read;
+            // cameras and KLAP/TPAP devices (whose discovery replies carry
+            // no state) and persisted devices poll soon, spread out so a restart doesn't hit
             // every device at once.
             next_poll_ms: now
-                + if live && class != KasaClass::Camera {
+                + if live && class != KasaClass::Camera && d.smart.is_none() {
                     self.cfg.poll_interval_ms
                 } else {
                     jitter_ms
@@ -707,6 +769,10 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 motion_backoff_ms: camera::MOTION_POLL_MS,
                 ..CameraState::default()
             },
+            smart: d.smart.clone(),
+            session: None,
+            auth_retry_ms: 0,
+            auth_backoff_ms: 0,
         }
     }
 
@@ -719,6 +785,19 @@ impl<H: Host, N: Net> Kasa<H, N> {
         if let Some(r) = p.registered.get(&local) {
             // Re-publish the info when capabilities or identity changed.
             let id = r.device_id.clone();
+            if &r.role != role {
+                // Promoted (a plug that lists outlets, a switch that
+                // reports brightness): same local id, new role.
+                self.routes
+                    .insert(id.clone(), (kasa_id.to_string(), role.clone()));
+                if let Some(r) = self
+                    .devices
+                    .get_mut(kasa_id)
+                    .and_then(|p| p.registered.get_mut(&local))
+                {
+                    r.role = role.clone();
+                }
+            }
             let key = (id.clone(), "__info".to_string());
             let digest = format!("{info:?}");
             if self.published.get(&key) != Some(&digest) {
@@ -809,11 +888,42 @@ impl<H: Host, N: Net> Kasa<H, N> {
         let Some(p) = self.devices.get_mut(kasa_id) else {
             return;
         };
+        // KLAP/TPAP discovery only names the family: a plug that lists
+        // outlets is a strip (EP40M), a switch that reports brightness a
+        // dimmer. The main device keeps its id under the new role.
+        let promoted = match p.class {
+            KasaClass::Plug | KasaClass::Switch if !s.children.is_empty() => Some(KasaClass::Strip),
+            KasaClass::Plug | KasaClass::Switch if s.brightness.is_some() => {
+                Some(KasaClass::Dimmer)
+            }
+            _ => None,
+        };
+        let mut reregister = false;
+        if let Some(class) = promoted {
+            let msg = format!("{}: is a {}", p.ident.name, class.as_str());
+            p.class = class;
+            p.ident.class = Some(class);
+            p.features.emeter &= emeter_capable(class);
+            p.relay_on = None;
+            reregister = true;
+            self.log(Level::Info, &msg);
+        }
+        let Some(p) = self.devices.get_mut(kasa_id) else {
+            return;
+        };
         // A strip's outlet states are only known from a reply that lists them.
         if p.class != KasaClass::Strip || !s.children.is_empty() {
             p.observed = true;
         }
-        let mut reregister = false;
+        // KLAP/TPAP discovery carries no name: the first read names the
+        // device (and a rename in the Kasa app follows).
+        if p.smart.is_some()
+            && let Some(alias) = s.alias.as_deref().map(clip)
+            && alias != p.ident.name
+        {
+            p.ident.name = alias.to_string();
+            reregister = true;
+        }
         if s.led_off.is_some() && !p.features.led {
             p.features.led = true;
             reregister = true;
@@ -935,6 +1045,10 @@ impl<H: Host, N: Net> Kasa<H, N> {
             return;
         };
         p.next_poll_ms = now + self.cfg.poll_interval_ms;
+        if p.smart.is_some() {
+            self.poll_smart(kasa_id);
+            return;
+        }
         let (Some(addr), emeter, due_history) =
             (p.addr(), p.features.emeter, now >= p.next_history_ms)
         else {
@@ -950,16 +1064,34 @@ impl<H: Host, N: Net> Kasa<H, N> {
                     CallError::Net(n) => n.to_string(),
                     CallError::Iot(i) => i.to_string(),
                 };
-                if let Some(p) = self.devices.get_mut(kasa_id)
-                    && !p.unreachable
-                {
-                    p.unreachable = true;
-                    let name = p.ident.name.clone();
-                    self.log(Level::Warn, &format!("{name}: state poll failed: {msg}"));
-                }
+                self.poll_failed(kasa_id, &msg);
                 return;
             }
         };
+        if !self.read_back(kasa_id, &s) {
+            return;
+        }
+        if emeter {
+            // Every energy exchange checks the tick budget; unfinished
+            // history stays due and runs on a later poll.
+            self.poll_energy(kasa_id, addr, due_history, now);
+        }
+    }
+
+    /// A poll failed: the device is unreachable (logged once).
+    fn poll_failed(&mut self, kasa_id: &str, msg: &str) {
+        if let Some(p) = self.devices.get_mut(kasa_id)
+            && !p.unreachable
+        {
+            p.unreachable = true;
+            let name = p.ident.name.clone();
+            self.log(Level::Warn, &format!("{name}: state poll failed: {msg}"));
+        }
+    }
+
+    /// Applies a state read unless another device answered at this
+    /// device's address. Whether it was applied.
+    fn read_back(&mut self, kasa_id: &str, s: &SysInfo) -> bool {
         let stored_mac = self.devices.get(kasa_id).and_then(|p| p.ident.mac.clone());
         let same_mac = matches!((&stored_mac, s.mac.as_deref()), (Some(a), Some(b)) if norm_mac(a) == norm_mac(b));
         let other = if let Some(i) = s.device_id.as_deref().filter(|i| !i.is_empty()) {
@@ -987,7 +1119,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
                     ),
                 );
             }
-            return;
+            return false;
         }
         if let Some(p) = self.devices.get_mut(kasa_id)
             && p.unreachable
@@ -996,12 +1128,88 @@ impl<H: Host, N: Net> Kasa<H, N> {
             let name = p.ident.name.clone();
             self.log(Level::Info, &format!("{name}: reachable again"));
         }
-        self.apply_sysinfo(kasa_id, &s);
-        if emeter {
-            // Every energy exchange checks the tick budget; unfinished
-            // history stays due and runs on a later poll.
-            self.poll_energy(kasa_id, addr, due_history, now);
+        self.apply_sysinfo(kasa_id, s);
+        true
+    }
+
+    /// One SMART request to a KLAP or TPAP device, reusing its session.
+    /// A rejected login holds new logins back (doubling from
+    /// [`AUTH_BACKOFF_MS`]): TPAP devices lock out after 15 wrong
+    /// passcodes.
+    fn smart_call(&mut self, kasa_id: &str, request: &Json) -> Result<Json, Failure> {
+        let now = self.net.monotonic_ms();
+        let deadline = self
+            .in_tick
+            .then_some(self.tick_started_ms + TICK_BUDGET_MS);
+        let p = self
+            .devices
+            .get_mut(kasa_id)
+            .ok_or_else(|| Failure::NotSent("device is gone".into()))?;
+        let (Some(host), Some(scheme)) = (p.host(), p.smart.clone()) else {
+            return Err(Failure::NotSent("device has no usable address".into()));
+        };
+        if p.session.is_none() && now < p.auth_retry_ms {
+            return Err(Failure::Auth(format!(
+                "the device rejected the login; next attempt in {} s",
+                (p.auth_retry_ms - now).div_ceil(1000)
+            )));
         }
+        let mut session = p.session.take();
+        let target = smart::Target {
+            host: &host,
+            scheme: &scheme,
+            account: self.cfg.credentials(),
+            deadline_ms: deadline,
+        };
+        let result = smart::call(&mut self.net, &target, &mut session, request);
+        let Some(p) = self.devices.get_mut(kasa_id) else {
+            return result;
+        };
+        p.session = session;
+        match &result {
+            Err(Failure::Auth(m)) if p.auth_retry_ms <= now => {
+                p.auth_backoff_ms =
+                    (p.auth_backoff_ms * 2).clamp(AUTH_BACKOFF_MS, MAX_AUTH_BACKOFF_MS);
+                p.auth_retry_ms = now + p.auth_backoff_ms;
+                let msg = format!(
+                    "{}: {m}; next login attempt in {} min",
+                    p.ident.name,
+                    p.auth_backoff_ms / 60_000
+                );
+                self.log(Level::Warn, &msg);
+            }
+            Ok(_) => p.auth_backoff_ms = 0,
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Polls a KLAP or TPAP device: device info, LED and outlets, mapped
+    /// onto the IOT [`SysInfo`]. No energy meter: no observed KLAP or TPAP
+    /// Kasa device has one.
+    fn poll_smart(&mut self, kasa_id: &str) {
+        let info = match self.smart_call(kasa_id, &smart_json::get_device_info()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.poll_failed(kasa_id, &e.to_string());
+                return;
+            }
+        };
+        let mut s = smart_json::parse_device_info(&info);
+        // Optional reads: a device without them answers an error.
+        if let Ok(v) = self.smart_call(kasa_id, &smart_json::get_led_info()) {
+            s.led_off = smart_json::parse_led(&v).map(|on| !on);
+        }
+        let strip = self
+            .devices
+            .get(kasa_id)
+            .is_some_and(|p| p.class == KasaClass::Strip);
+        if (strip || smart_json::child_count(&info).unwrap_or(0) > 0)
+            && let Ok(v) = self.smart_call(kasa_id, &smart_json::get_child_device_list())
+        {
+            s.children = smart_json::parse_children(&v);
+        }
+        self.read_back(kasa_id, &s);
     }
 
     /// Reads the energy meter (and the history when due) and publishes it.
@@ -1075,7 +1283,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
     fn linkie(&mut self, kasa_id: &str, req: &LinkieRequest) -> Result<Json, CamError> {
         let (user, pass) = self
             .cfg
-            .camera_credentials()
+            .credentials()
             .map(|(u, p)| (u.to_string(), p.to_string()))
             .ok_or(CamError::NoCredentials)?;
         let host = self
@@ -1105,7 +1313,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             return;
         };
         p.next_poll_ms = now + self.cfg.poll_interval_ms;
-        if self.cfg.camera_credentials().is_none() {
+        if self.cfg.credentials().is_none() {
             return;
         }
         let reply = match self.linkie(kasa_id, &camera::probe_all()) {
@@ -1279,6 +1487,33 @@ impl<H: Host, N: Net> Kasa<H, N> {
 
     // ── Discovery ─────────────────────────────────────────────────────
 
+    /// Sends both probes to `ip`: the IOT one on port 9999 and the TDP one
+    /// on port 20002 (KLAP and TPAP devices). Fine when either went out;
+    /// otherwise both errors.
+    fn send_probes(
+        &mut self,
+        ip: Ipv4Addr,
+        iot_probe: &[u8],
+        tdp_probe: &[u8],
+    ) -> Result<(), String> {
+        let a = self
+            .net
+            .udp_send(SocketAddrV4::new(ip, discovery::DISCOVERY_PORT), iot_probe);
+        let b = self
+            .net
+            .udp_send(SocketAddrV4::new(ip, tdp::TDP_PORT), tdp_probe);
+        match (a, b) {
+            (Err(a), Err(b)) => Err(format!("{ip}: {a}; port {}: {b}", tdp::TDP_PORT)),
+            _ => Ok(()),
+        }
+    }
+
+    fn tdp_probe(&mut self) -> Vec<u8> {
+        let mut serial = [0u8; 4];
+        self.net.random(&mut serial);
+        tdp::probe(u32::from_be_bytes(serial))
+    }
+
     /// Starts a discovery run when one is due: opens the socket, sends
     /// the broadcast probes (the limited broadcast and each local
     /// network's subnet broadcast), and sets up the unicast probes of
@@ -1296,15 +1531,15 @@ impl<H: Host, N: Net> Kasa<H, N> {
             return false;
         }
         let probe = discovery::probe();
+        let tdp_probe = self.tdp_probe();
         let local = self.net.local_networks();
         let mut limited_broadcast = false;
         let mut broadcast_nets: Vec<LocalNetwork> = Vec::new();
         let mut refused = Vec::new();
         if self.cfg.broadcast {
-            let to = SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery::DISCOVERY_PORT);
-            match self.net.udp_send(to, &probe) {
+            match self.send_probes(Ipv4Addr::BROADCAST, &probe, &tdp_probe) {
                 Ok(()) => limited_broadcast = true,
-                Err(e) => refused.push(format!("{}: {e}", to.ip())),
+                Err(e) => refused.push(e),
             }
             // Some networks drop the limited broadcast, and a host with
             // several interfaces sends it on one; the subnet broadcast of
@@ -1316,11 +1551,10 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 let ok = if let Some(&(_, ok)) = sent.iter().find(|(a, _)| *a == ip) {
                     ok
                 } else {
-                    let to = SocketAddrV4::new(ip, discovery::DISCOVERY_PORT);
-                    let ok = match self.net.udp_send(to, &probe) {
+                    let ok = match self.send_probes(ip, &probe, &tdp_probe) {
                         Ok(()) => true,
                         Err(e) => {
-                            refused.push(format!("{ip}: {e}"));
+                            refused.push(e);
                             false
                         }
                     };
@@ -1340,7 +1574,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 let msg = if self.cfg.broadcast {
                     format!(
                         "discovery broadcast refused ({}); grant udp://255.255.255.255:9999 \
-                         or set discovery_targets to find devices",
+                         and :20002, or set discovery_targets to find devices",
                         refused.join("; ")
                     )
                 } else {
@@ -1391,6 +1625,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
         }
         // Paced unicast: a back-to-back burst of 254 datagrams gets dropped.
         let probe = discovery::probe();
+        let tdp_probe = self.tdp_probe();
         let mut batch = Vec::new();
         if let Some(s) = &mut self.sweep {
             let end = (s.next + PROBES_PER_TICK).min(s.targets.len());
@@ -1402,10 +1637,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 self.net.sleep_ms(discovery::UNICAST_PACING_MS);
             }
             // Per-target errors (EHOSTDOWN from dead IPs) are uninteresting.
-            if self
-                .net
-                .udp_send(SocketAddrV4::new(*ip, discovery::DISCOVERY_PORT), &probe)
-                .is_ok()
+            if self.send_probes(*ip, &probe, &tdp_probe).is_ok()
                 && let Some(s) = &mut self.sweep
             {
                 s.probed.insert(*ip);
@@ -1438,11 +1670,20 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 );
                 continue;
             }
-            match discovery::parse_reply(ip, &data) {
-                Some(d) => self.adopt(&d, true),
-                None => self.log(
+            let parsed = if tdp::is_tdp(&data) || data.first() == Some(&b'{') {
+                tdp::parse_reply(ip, &data)
+            } else {
+                discovery::parse_reply(ip, &data).ok_or(tdp::Skip::Malformed)
+            };
+            match parsed {
+                Ok(d) => self.adopt(&d, true),
+                Err(tdp::Skip::Malformed) => self.log(
                     Level::Debug,
                     &format!("discovery: unparsable reply from {ip}"),
+                ),
+                Err(tdp::Skip::Unsupported(what)) => self.log(
+                    Level::Debug,
+                    &format!("discovery: {ip} is {}, which is not supported", clip(&what)),
                 ),
             }
         }
@@ -1526,7 +1767,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 self.poll_iot(&id, now);
             }
         }
-        if self.cfg.camera_motion && self.cfg.camera_credentials().is_some() {
+        if self.cfg.camera_motion && self.cfg.credentials().is_some() {
             let now = self.net.monotonic_ms();
             let cams: Vec<String> = self
                 .devices
@@ -1572,7 +1813,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
         match role {
             Role::Camera | Role::CameraChild(_) => match self.camera_op(&kasa_id, &role, cmd) {
                 Ok(op) => {
-                    if self.cfg.camera_credentials().is_none() {
+                    if self.cfg.credentials().is_none() {
                         return unavailable(CamError::NoCredentials.to_string());
                     }
                     self.queue.push_back(Pending {
@@ -1603,6 +1844,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
         let Some(p) = self.devices.get(kasa_id) else {
             return unavailable("device is gone");
         };
+        if p.smart.is_some() {
+            return self.smart_command(kasa_id, role, device, cmd);
+        }
         let Some(addr) = p.addr() else {
             return unavailable("device has no usable address");
         };
@@ -1626,10 +1870,11 @@ impl<H: Host, N: Net> Kasa<H, N> {
         }
         // Validate and build the request; nothing has been sent yet, so
         // every refusal here is a plain `err`.
-        let (req, capability, fields) = match iot_request(p, role, cmd) {
+        let (write, capability, fields) = match plan_write(p, role, cmd) {
             Ok(r) => r,
             Err(r) => return r,
         };
+        let req = write.iot();
         let result = self
             .iot_call(addr, &req)
             .and_then(|v| iot::check_reply(&req, &v).map_err(CallError::Iot));
@@ -1654,6 +1899,46 @@ impl<H: Host, N: Net> Kasa<H, N> {
             Err(CallError::Iot(e)) => {
                 self.forget_switch_state(kasa_id, role, &capability);
                 CommandResult::Unknown(format!("reply unusable: {e}"))
+            }
+        }
+    }
+
+    /// A command to a KLAP or TPAP device, with the same H5 outcomes as
+    /// IOT: a failure before the request went out (including any
+    /// handshake step) is `err`, a rejected login `permission-denied`.
+    fn smart_command(
+        &mut self,
+        kasa_id: &str,
+        role: &Role,
+        device: &str,
+        cmd: &Command,
+    ) -> CommandResult {
+        let Some(p) = self.devices.get(kasa_id) else {
+            return unavailable("device is gone");
+        };
+        let (write, capability, fields) = match plan_write(p, role, cmd) {
+            Ok(r) => r,
+            Err(r) => return r,
+        };
+        let Some(req) = write.smart() else {
+            return invalid(format!(
+                "{}::{} is not supported over KLAP/TPAP",
+                cmd.capability, cmd.action
+            ));
+        };
+        match self.smart_call(kasa_id, &req) {
+            Ok(_) => {
+                self.remember_iot_state(kasa_id, role, &capability, &fields);
+                self.publish_confirmed(device, &capability, &fields);
+                CommandResult::OkWithState(fields)
+            }
+            Err(Failure::NotSent(m)) => unavailable(m),
+            Err(Failure::Auth(m)) => CommandResult::Err(Error::PermissionDenied(m)),
+            Err(Failure::Device(e)) if e.is_invalid_request() => invalid(e.to_string()),
+            Err(Failure::Device(e)) => unavailable(e.to_string()),
+            Err(Failure::Sent(m)) => {
+                self.forget_switch_state(kasa_id, role, &capability);
+                CommandResult::Unknown(m)
             }
         }
     }
@@ -1894,7 +2179,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
     fn snapshot(&mut self, kasa_id: &str) -> CommandResult {
         let Some((user, pass)) = self
             .cfg
-            .camera_credentials()
+            .credentials()
             .map(|(u, p)| (u.to_string(), p.to_string()))
         else {
             return unavailable(CamError::NoCredentials.to_string());
@@ -1960,7 +2245,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
     fn start_stream(&mut self, kasa_id: &str) -> Result<(), String> {
         let (user, pass) = self
             .cfg
-            .camera_credentials()
+            .credentials()
             .map(|(u, p)| (u.to_string(), p.to_string()))
             .ok_or_else(|| CamError::NoCredentials.to_string())?;
         let host = self
@@ -2049,11 +2334,44 @@ fn cam_error_result(e: &CamError) -> CommandResult {
     }
 }
 
-/// A smart-home command as request + the state it sets.
-type IotPlan = (Request, String, Vec<KeyValue>);
+/// What a smart-home command writes, before it is encoded for IOT or
+/// SMART.
+enum Write {
+    Relay(bool),
+    Outlet(String, bool),
+    Brightness(u8),
+    Led(bool),
+    /// Bulbs (IOT only).
+    Light(LightChange),
+}
 
-/// Validates a smart-home command and builds its request.
-fn iot_request(p: &Physical, role: &Role, cmd: &Command) -> Result<IotPlan, CommandResult> {
+impl Write {
+    fn iot(&self) -> Request {
+        match self {
+            Write::Relay(on) => iot::set_relay_state(*on, None),
+            Write::Outlet(child, on) => iot::set_relay_state(*on, Some(child)),
+            Write::Brightness(b) => iot::set_brightness(*b),
+            Write::Led(on) => iot::set_led_off(!on),
+            Write::Light(change) => iot::transition_light_state(change),
+        }
+    }
+
+    fn smart(&self) -> Option<Json> {
+        Some(match self {
+            Write::Relay(on) => smart_json::set_on(*on),
+            Write::Outlet(child, on) => smart_json::control_child(child, &smart_json::set_on(*on)),
+            Write::Brightness(b) => smart_json::set_brightness(*b),
+            Write::Led(on) => smart_json::set_led(*on),
+            Write::Light(_) => return None,
+        })
+    }
+}
+
+/// A smart-home command as the write + the state it sets.
+type Plan = (Write, String, Vec<KeyValue>);
+
+/// Validates a smart-home command and plans its write.
+fn plan_write(p: &Physical, role: &Role, cmd: &Command) -> Result<Plan, CommandResult> {
     let args = &cmd.args;
     let is_bulb = matches!(role, Role::Bulb { .. });
     match (
@@ -2086,15 +2404,15 @@ fn iot_request(p: &Physical, role: &Role, cmd: &Command) -> Result<IotPlan, Comm
                 args::bool(args, "state")
                     .ok_or_else(|| invalid("switch::set requires `state: bool`"))?
             };
-            let req = match role {
-                Role::Outlet { child_id } => iot::set_relay_state(on, Some(child_id)),
-                _ if is_bulb => iot::transition_light_state(&LightChange {
+            let write = match role {
+                Role::Outlet { child_id } => Write::Outlet(child_id.clone(), on),
+                _ if is_bulb => Write::Light(LightChange {
                     on: Some(on),
                     ..LightChange::default()
                 }),
-                _ => iot::set_relay_state(on, None),
+                _ => Write::Relay(on),
             };
-            Ok((req, cap::SWITCH.into(), switch_fields(on)))
+            Ok((write, cap::SWITCH.into(), switch_fields(on)))
         }
         (cap::DIMMER, "set", _) if matches!(role, Role::Dimmer | Role::Bulb { .. }) => {
             let level = args::number(args, "level")
@@ -2104,15 +2422,15 @@ fn iot_request(p: &Physical, role: &Role, cmd: &Command) -> Result<IotPlan, Comm
                 })?;
             // Kasa brightness is 1–100; a tiny positive level is 1 %.
             let pct = level_to_percent(level).max(1);
-            let req = if is_bulb {
-                iot::transition_light_state(&LightChange {
+            let write = if is_bulb {
+                Write::Light(LightChange {
                     brightness: Some(pct),
                     ..LightChange::default()
                 })
             } else {
-                iot::set_brightness(pct)
+                Write::Brightness(pct)
             };
-            Ok((req, cap::DIMMER.into(), dimmer_fields(pct)))
+            Ok((write, cap::DIMMER.into(), dimmer_fields(pct)))
         }
         (cap::COLOR_LIGHT, "set", _) => match *role {
             Role::Bulb { color, temp } if color || temp => color_request(p, color, temp, args),
@@ -2123,7 +2441,7 @@ fn iot_request(p: &Physical, role: &Role, cmd: &Command) -> Result<IotPlan, Comm
         {
             let on = args::bool(args, "on")
                 .ok_or_else(|| invalid("status-led::set requires `on: bool`"))?;
-            Ok((iot::set_led_off(!on), Ext::StatusLed.key(), led_fields(on)))
+            Ok((Write::Led(on), Ext::StatusLed.key(), led_fields(on)))
         }
         (c, act, _) => Err(invalid(format!(
             "unsupported command {c}::{act} for this device"
@@ -2138,7 +2456,7 @@ fn color_request(
     color: bool,
     temp: bool,
     args: &[KeyValue],
-) -> Result<IotPlan, CommandResult> {
+) -> Result<Plan, CommandResult> {
     let (kmin, kmax) = mapping::BULB_KELVIN_RANGE;
     let prev = p.light.unwrap_or_default();
     if args::has(args, "color_temp_kelvin") {
@@ -2163,11 +2481,7 @@ fn color_request(
             prev.brightness.unwrap_or(100),
             Some(kelvin),
         );
-        return Ok((
-            iot::transition_light_state(&change),
-            cap::COLOR_LIGHT.into(),
-            fields,
-        ));
+        return Ok((Write::Light(change), cap::COLOR_LIGHT.into(), fields));
     }
     if !color {
         return Err(invalid("this bulb has no HSV color"));
@@ -2187,7 +2501,7 @@ fn color_request(
     let hue = u16::try_from(unit_to(hue, 360)).unwrap_or(360);
     let (sat, bri) = (level_to_percent(sat), level_to_percent(value));
     Ok((
-        iot::transition_light_state(&LightChange::hsv(hue, sat, bri)),
+        Write::Light(LightChange::hsv(hue, sat, bri)),
         cap::COLOR_LIGHT.into(),
         color_fields(hue, sat, bri, temp.then_some(0)),
     ))
@@ -2253,6 +2567,10 @@ fn record(id: &str, p: &Physical) -> Json {
     if p.address_stale {
         rec["address_stale"] = json!(true);
     }
+    if let Some(s) = &p.smart {
+        rec["smart"] =
+            json!({ "transport": s.transport.as_str(), "port": s.port, "owner": s.owner });
+    }
     rec
 }
 
@@ -2262,7 +2580,18 @@ fn parse_record(e: &Json) -> Option<Discovered> {
         id: e.get("id")?.as_str()?.to_string(),
         class: discovery::KasaClass::parse(e.get("class")?.as_str()?),
         sysinfo: SysInfo::parse(e.get("sysinfo")?),
-        smart: None,
+        smart: match e.get("smart") {
+            Some(s) => Some(Scheme {
+                transport: tdp::Transport::parse(s.get("transport")?.as_str()?)?,
+                port: u16::try_from(s.get("port")?.as_u64()?).ok()?,
+                owner: s
+                    .get("owner")
+                    .and_then(Json::as_str)
+                    .filter(|o| o.len() == 32)
+                    .map(str::to_string),
+            }),
+            None => None,
+        },
     })
 }
 

@@ -1,18 +1,22 @@
 //! Test doubles: a recording [`Host`] and a [`Net`] with simulated Kasa
-//! devices behind it (smart-home devices on TCP/UDP 9999, cameras on
-//! LINKIE2 and the stream port).
+//! devices behind it (smart-home devices on TCP/UDP 9999, KLAP and TPAP
+//! devices on UDP 20002 and HTTP 80, cameras on LINKIE2 and the stream
+//! port).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value as Json, json};
 
 use crate::media::PluginPipeConfig;
 use crate::platform::{ByteStream, Host, LocalNetwork, Net, NetError, PipeSink, UdpRecv};
 use crate::protocol::http::{HttpRequest, HttpResponse};
-use crate::protocol::{cipher, iot, linkie};
+use crate::protocol::tdp::{self, Transport};
+use crate::protocol::{cipher, iot, klap, linkie, tpap};
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{CommandResult, DeviceInfo};
 use oxidhome_sdk::bindings::oxidhome::plugin::logging::Level;
 use oxidhome_sdk::bindings::oxidhome::plugin::types::{Error, KeyValue, Value};
@@ -288,6 +292,304 @@ impl FakeIot {
     }
 }
 
+/// The device side of a KLAP or TPAP session.
+#[derive(Debug, Clone)]
+enum ServerSession {
+    Klap(klap::Session),
+    Tpap(tpap::Session),
+}
+
+/// A pending KLAP or TPAP login on the device.
+#[derive(Debug, Clone)]
+enum Login {
+    Klap {
+        local: Vec<u8>,
+        remote: Vec<u8>,
+        auth: Vec<u8>,
+        cookie: String,
+    },
+    Tpap {
+        w0: p256::Scalar,
+        w1: p256::Scalar,
+        y: p256::Scalar,
+        ctx: Vec<u8>,
+    },
+}
+
+/// A simulated KLAP or TPAP device (KS205, KS225, EP40M): UDP 20002 and
+/// SMART JSON over HTTP port 80.
+#[derive(Debug, Clone)]
+pub struct FakeSmart {
+    pub transport: Transport,
+    /// The TDP discovery result (`device_id`, `device_model`, …).
+    pub discovery: Json,
+    /// `get_device_info`.
+    pub info: Json,
+    /// `get_child_device_list` entries.
+    pub children: Vec<Json>,
+    pub led_rule: String,
+    /// The Kasa account the device is bound to; `None`: factory defaults
+    /// (KLAP) or the MAC-derived passcode (TPAP).
+    pub account: Option<(String, String)>,
+    /// Fail the next exchanges with this error.
+    pub fail: Option<NetError>,
+    /// Answer every write with this `error_code`.
+    pub err_code: i64,
+    /// SMART requests received (decrypted).
+    pub requests: Vec<Json>,
+    /// Completed logins.
+    pub handshakes: usize,
+    /// Failed TPAP logins (the real device locks out after 15).
+    pub rejected: usize,
+    login: Option<Login>,
+    session: Option<ServerSession>,
+}
+
+impl FakeSmart {
+    pub fn new(transport: Transport, discovery: Json, info: Json) -> Self {
+        Self {
+            transport,
+            discovery,
+            info,
+            children: Vec::new(),
+            led_rule: "always".into(),
+            account: None,
+            fail: None,
+            err_code: 0,
+            requests: Vec::new(),
+            handshakes: 0,
+            rejected: 0,
+            login: None,
+            session: None,
+        }
+    }
+
+    /// The device forgets the session (it expired or the device rebooted).
+    pub fn expire_session(&mut self) {
+        self.session = None;
+    }
+
+    fn mac(&self) -> String {
+        self.info["mac"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn discovery_reply(&self) -> Vec<u8> {
+        let mut r = self.discovery.clone();
+        r["mgt_encrypt_schm"]["encrypt_type"] = json!(match self.transport {
+            Transport::Klap { .. } => "KLAP",
+            Transport::Tpap => "TPAP",
+        });
+        r["mgt_encrypt_schm"]["lv"] = json!(match self.transport {
+            Transport::Klap { v2: false } => 1,
+            _ => 2,
+        });
+        r["mgt_encrypt_schm"]["http_port"] = json!(80);
+        if let Some((user, _)) = &self.account {
+            r["owner"] = json!(tdp::owner_of(user));
+        }
+        tdp::packet(
+            json!({ "result": r, "error_code": 0 })
+                .to_string()
+                .as_bytes(),
+            1,
+        )
+    }
+
+    fn handle(&mut self, req: &HttpRequest, now_ms: u64) -> HttpResponse {
+        let resp = |status: u16, body: Vec<u8>| HttpResponse {
+            status,
+            headers: Vec::new(),
+            body,
+        };
+        let path = req.path.as_str();
+        match (self.transport, path) {
+            (Transport::Klap { v2 }, klap::HANDSHAKE1_PATH) => {
+                let (user, pass) = self.account.clone().unwrap_or_else(|| {
+                    let (u, p) = klap::DEFAULT_CREDENTIALS[0];
+                    (u.to_string(), p.to_string())
+                });
+                let auth = klap::auth_hash(v2, &user, &pass);
+                let remote: Vec<u8> = (0x10..0x20).collect();
+                let mut body = remote.clone();
+                body.extend_from_slice(&klap::server_hash(v2, &req.body, &remote, &auth));
+                let cookie = format!("C{}", self.handshakes);
+                self.login = Some(Login::Klap {
+                    local: req.body.clone(),
+                    remote,
+                    auth,
+                    cookie: cookie.clone(),
+                });
+                HttpResponse {
+                    status: 200,
+                    headers: vec![(
+                        "Set-Cookie".into(),
+                        format!("{}={cookie};TIMEOUT=86400", klap::SESSION_COOKIE),
+                    )],
+                    body,
+                }
+            }
+            (Transport::Klap { v2 }, klap::HANDSHAKE2_PATH) => {
+                let Some(Login::Klap {
+                    local,
+                    remote,
+                    auth,
+                    cookie,
+                }) = self.login.take()
+                else {
+                    return resp(400, Vec::new());
+                };
+                let sent = req.header("Cookie").unwrap_or_default();
+                if sent != format!("{}={cookie}", klap::SESSION_COOKIE)
+                    || req.body != klap::client_hash(v2, &local, &remote, &auth)
+                {
+                    return resp(403, Vec::new());
+                }
+                self.handshakes += 1;
+                self.session = Some(ServerSession::Klap(klap::Session::new(
+                    &local,
+                    &remote,
+                    &auth,
+                    cookie,
+                    Some(86_400),
+                    now_ms,
+                )));
+                resp(200, Vec::new())
+            }
+            (Transport::Klap { .. }, p) if p.starts_with("/app/request?seq=") => {
+                let Some(ServerSession::Klap(s)) = self.session.clone() else {
+                    return resp(403, Vec::new());
+                };
+                let seq: i32 = p["/app/request?seq=".len()..].parse().expect("seq");
+                let plain = s.open(seq, &req.body).expect("a valid KLAP request");
+                let reply = self.smart(&plain);
+                resp(200, s.seal(seq, &reply))
+            }
+            (Transport::Tpap, tpap::LOGIN_PATH) => {
+                let v: Json = serde_json::from_slice(&req.body).expect("JSON login");
+                let reply = self.tpap_login(&v);
+                resp(200, reply.to_string().into_bytes())
+            }
+            (Transport::Tpap, p) if p.starts_with("/stok=") => {
+                let Some(ServerSession::Tpap(s)) = self.session.clone() else {
+                    return resp(200, br#"{"error_code":-40401}"#.to_vec());
+                };
+                if p != tpap::ds_path(&s.stok) {
+                    return resp(200, br#"{"error_code":-40401}"#.to_vec());
+                }
+                let seq = u32::from_be_bytes(req.body[..4].try_into().expect("seq"));
+                let plain = s.open(seq, &req.body).expect("a valid TPAP request");
+                let reply = self.smart(&plain);
+                resp(200, s.seal(seq, &reply))
+            }
+            _ => resp(404, Vec::new()),
+        }
+    }
+
+    fn tpap_login(&mut self, v: &Json) -> Json {
+        let p = &v["params"];
+        match p["sub_method"].as_str().unwrap_or_default() {
+            "discover" => json!({"error_code": 0, "result": {
+                "mac": self.mac(),
+                "tpap": {"pake": [if self.account.is_some() { 2 } else { 0 }], "tls": 0, "port": 80,
+                    "user_hash_type": 0}}}),
+            "pake_register" => {
+                let passcode = match &self.account {
+                    Some((u, pw)) => format!("{u}/{pw}"),
+                    None => tpap::default_passcode(&self.mac()).expect("MAC"),
+                };
+                let salt = [7u8; 16];
+                let (w0, w1) = tpap::derive_w(&passcode, &salt, 100);
+                let y = tpap::verifier::scalar([3; 32]);
+                let user_random = B64
+                    .decode(p["user_random"].as_str().unwrap_or_default())
+                    .expect("user_random");
+                let dev_random = [2u8; 32];
+                self.login = Some(Login::Tpap {
+                    w0,
+                    w1,
+                    y,
+                    ctx: tpap::context(&user_random, &dev_random),
+                });
+                json!({"error_code": 0, "result": {
+                    "dev_salt": B64.encode(salt), "dev_random": B64.encode(dev_random),
+                    "dev_share": B64.encode(tpap::verifier::share(&w0, &y)),
+                    "iterations": 100, "encryption": "aes_128_ccm", "cipher_suites": 1}})
+            }
+            "pake_share" => {
+                let Some(Login::Tpap { w0, w1, y, ctx }) = self.login.take() else {
+                    return json!({"error_code": -1});
+                };
+                let b = |k: &str| {
+                    B64.decode(p[k].as_str().unwrap_or_default())
+                        .unwrap_or_default()
+                };
+                let Some((confirm, shared)) = tpap::verifier::confirm(
+                    &w0,
+                    &w1,
+                    &y,
+                    &b("user_share"),
+                    &b("user_confirm"),
+                    &ctx,
+                ) else {
+                    self.rejected += 1;
+                    return json!({"error_code": -1501});
+                };
+                self.handshakes += 1;
+                let stok = format!("tok{}", self.handshakes);
+                self.session = Some(ServerSession::Tpap(tpap::verifier::session(
+                    shared, &stok, 1,
+                )));
+                json!({"error_code": 0, "result": {"dev_confirm": B64.encode(confirm), "stok": stok,
+                    "start_seq": 1, "expired": 3600}})
+            }
+            _ => json!({"error_code": -1002}),
+        }
+    }
+
+    /// One SMART request → reply JSON bytes.
+    fn smart(&mut self, plain: &[u8]) -> Vec<u8> {
+        let req: Json = serde_json::from_slice(plain).expect("SMART JSON");
+        self.requests.push(req.clone());
+        self.method(&req).to_string().into_bytes()
+    }
+
+    fn method(&mut self, req: &Json) -> Json {
+        let params = &req["params"];
+        let ok = |result: Json| json!({ "error_code": 0, "result": result });
+        let write = self.err_code;
+        match req["method"].as_str().unwrap_or_default() {
+            "get_device_info" => ok(self.info.clone()),
+            "get_led_info" => ok(json!({ "led_rule": self.led_rule, "led_status": true })),
+            "get_child_device_list" => ok(json!({
+                "child_device_list": self.children, "start_index": 0, "sum": self.children.len()
+            })),
+            _ if write != 0 => json!({ "error_code": write }),
+            "set_device_info" => {
+                for (k, v) in params.as_object().into_iter().flatten() {
+                    self.info[k] = v.clone();
+                }
+                json!({ "error_code": 0 })
+            }
+            "set_led_info" => {
+                self.led_rule = params["led_rule"].as_str().unwrap_or_default().to_string();
+                json!({ "error_code": 0 })
+            }
+            "control_child" => {
+                let id = params["device_id"].clone();
+                let inner = &params["requestData"];
+                let Some(c) = self.children.iter_mut().find(|c| c["device_id"] == id) else {
+                    return json!({ "error_code": -1008 });
+                };
+                for (k, v) in inner["params"].as_object().into_iter().flatten() {
+                    c[k] = v.clone();
+                }
+                ok(json!({ "responseData": { "error_code": 0 } }))
+            }
+            _ => json!({ "error_code": -1002 }),
+        }
+    }
+}
+
 /// A simulated camera.
 #[derive(Debug, Clone, Default)]
 pub struct FakeCam {
@@ -390,6 +692,7 @@ impl ByteStream for FakeStream {
 #[derive(Default)]
 pub struct FakeNet {
     pub iot: HashMap<Ipv4Addr, FakeIot>,
+    pub smart: HashMap<Ipv4Addr, FakeSmart>,
     pub cams: HashMap<Ipv4Addr, FakeCam>,
     pub udp_open: bool,
     /// Refuse sends to `255.255.255.255` (no rule names it, or the
@@ -408,6 +711,8 @@ pub struct FakeNet {
     pub unix_ms: u64,
     pub slept_ms: u64,
     pub tcp_count: usize,
+    /// Plain-HTTP exchanges with KLAP and TPAP devices.
+    pub http_count: usize,
     /// Clock advance per TCP or HTTPS call (a slow or timing-out device).
     pub latency_ms: u64,
 }
@@ -418,7 +723,14 @@ impl FakeNet {
         self.unix_ms += ms;
     }
 
-    fn discovery_reply(&mut self, ip: Ipv4Addr) {
+    fn discovery_reply(&mut self, ip: Ipv4Addr, port: u16) {
+        if port == tdp::TDP_PORT {
+            if let Some(d) = self.smart.get(&ip) {
+                let reply = d.discovery_reply();
+                self.udp_inbox.push_back((ip, reply));
+            }
+            return;
+        }
         if let Some(d) = self.iot.get(&ip) {
             let reply = json!({ "system": { "get_sysinfo": d.sysinfo.clone() } });
             self.udp_inbox
@@ -453,8 +765,19 @@ impl Net for FakeNet {
     }
     fn udp_send(&mut self, to: SocketAddrV4, data: &[u8]) -> Result<(), NetError> {
         assert!(self.udp_open, "send on a closed socket");
-        assert_eq!(to.port(), 9999);
-        assert_eq!(cipher::decrypt(data), br#"{"system":{"get_sysinfo":{}}}"#);
+        if to.port() == tdp::TDP_PORT {
+            assert!(tdp::is_tdp(data));
+            let mut check = data.to_vec();
+            check[12..16].copy_from_slice(&0x5A6B_7C8D_u32.to_be_bytes());
+            assert_eq!(
+                tdp::crc32(&check).to_be_bytes(),
+                data[12..16],
+                "TDP checksum"
+            );
+        } else {
+            assert_eq!(to.port(), 9999);
+            assert_eq!(cipher::decrypt(data), br#"{"system":{"get_sysinfo":{}}}"#);
+        }
         if (self.refuse_broadcast && to.ip().is_broadcast()) || self.refuse_to.contains(to.ip()) {
             return Err(NetError::NotSent("permission denied".into()));
         }
@@ -464,23 +787,19 @@ impl Net for FakeNet {
             .iter()
             .find(|n| n.broadcast() == Some(*to.ip()))
             .copied();
+        let mut all: Vec<Ipv4Addr> = self.iot.keys().chain(self.smart.keys()).copied().collect();
+        all.sort();
+        all.dedup();
         if to.ip().is_broadcast() {
-            let ips: Vec<Ipv4Addr> = self.iot.keys().copied().collect();
-            for ip in ips {
-                self.discovery_reply(ip);
+            for ip in all {
+                self.discovery_reply(ip, to.port());
             }
         } else if let Some(net) = subnet {
-            let ips: Vec<Ipv4Addr> = self
-                .iot
-                .keys()
-                .copied()
-                .filter(|ip| net.contains((*ip).into()))
-                .collect();
-            for ip in ips {
-                self.discovery_reply(ip);
+            for ip in all.into_iter().filter(|ip| net.contains((*ip).into())) {
+                self.discovery_reply(ip, to.port());
             }
         } else {
-            self.discovery_reply(*to.ip());
+            self.discovery_reply(*to.ip(), to.port());
         }
         Ok(())
     }
@@ -500,6 +819,25 @@ impl Net for FakeNet {
     fn local_networks(&mut self) -> Vec<LocalNetwork> {
         self.local_nets.clone()
     }
+    fn http(&mut self, req: &HttpRequest, _timeout_ms: u64) -> Result<HttpResponse, NetError> {
+        self.http_count += 1;
+        self.now_ms += self.latency_ms;
+        let now = self.now_ms;
+        let ip: Ipv4Addr = req
+            .host
+            .parse()
+            .map_err(|_| NetError::NotSent("bad host".into()))?;
+        let Some(d) = self.smart.get_mut(&ip) else {
+            return Err(NetError::NotSent("connection refused".into()));
+        };
+        if let Some(e) = d.fail.clone() {
+            return Err(e);
+        }
+        assert_eq!(req.port, 80);
+        assert_eq!(req.pin_key, None);
+        Ok(d.handle(req, now))
+    }
+
     fn https(&mut self, req: &HttpRequest, _timeout_ms: u64) -> Result<HttpResponse, NetError> {
         self.now_ms += self.latency_ms;
         let ip: Ipv4Addr = req

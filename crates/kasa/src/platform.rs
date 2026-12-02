@@ -3,11 +3,11 @@
 //!
 //! - [`Host`]: the `OxidHome` host imports the plugin uses (devices,
 //!   events, config, storage, blob-store, logging, media).
-//! - [`Net`]: sockets, HTTPS, clocks and randomness. The real
+//! - [`Net`]: sockets, HTTP(S), clocks and randomness. The real
 //!   implementation ([`crate::wasm::WasiNet`]) runs TCP over
-//!   `wasi:sockets`, discovery over the host's discovery socket, and
-//!   camera HTTPS through the SDK's HTTP client, in the `streaming-plugin`
-//!   world.
+//!   `wasi:sockets`, discovery over the host's discovery socket, camera
+//!   HTTPS and KLAP/TPAP HTTP through the SDK's HTTP client, and
+//!   randomness over `wasi:random`, in the `streaming-plugin` world.
 //!
 //! Errors: [`Host`] methods return the host's `error` unchanged; [`Net`]
 //! methods return [`NetError`], split by whether anything was sent.
@@ -151,6 +151,9 @@ pub trait Net {
     /// self-signed certificates: the host trusts each on first use and
     /// pins it by `req.pin_key`, or per address and port without one.
     fn https(&mut self, req: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, NetError>;
+    /// One buffered plain-HTTP exchange with a KLAP or TPAP device (the
+    /// body is read for statuses under 400 only).
+    fn http(&mut self, req: &HttpRequest, timeout_ms: u64) -> Result<HttpResponse, NetError>;
     /// Opens a streaming HTTPS response: status and headers now, body via
     /// the returned stream.
     fn https_stream(
@@ -164,7 +167,7 @@ pub trait Net {
     fn unix_ms(&self) -> u64;
     /// Sleeps (used for the 3 ms discovery pacing only).
     fn sleep_ms(&mut self, ms: u64);
-    /// Fills `buf` with random bytes (UUIDs, player ids, jitter, RTP
-    /// seeds; nothing security-relevant).
+    /// Fills `buf` with cryptographically secure random bytes (KLAP
+    /// seeds and SPAKE2+ secrets, as well as UUIDs, jitter and RTP seeds).
     fn random(&mut self, buf: &mut [u8]);
 }

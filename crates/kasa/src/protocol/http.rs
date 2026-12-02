@@ -1,4 +1,4 @@
-//! Transport-neutral HTTPS request/response shapes and the camera's HTTP
+//! Transport-neutral HTTP(S) request/response shapes and the camera's HTTP
 //! Basic credentials.
 //!
 //! Every camera endpoint is HTTPS with a **self-signed** certificate and
@@ -30,7 +30,8 @@ impl Method {
     }
 }
 
-/// One HTTPS request to a camera.
+/// One HTTP(S) request: HTTPS to a camera, plain HTTP to a KLAP or TPAP
+/// device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: Method,
@@ -104,7 +105,7 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
-/// A buffered HTTPS response.
+/// A buffered HTTP(S) response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,

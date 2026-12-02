@@ -9,6 +9,7 @@ pub mod mapping;
 pub mod media;
 pub mod platform;
 pub mod protocol;
+pub mod smart;
 pub mod wasm;
 
 #[cfg(test)]
