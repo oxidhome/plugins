@@ -325,7 +325,11 @@ pub fn account_passcode(
     let Some(e) = extra else {
         return plain();
     };
-    let kind = get_str(e, "type").unwrap_or_default().to_ascii_lowercase();
+    let kind = match e.get("type") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(t)) => t.to_ascii_lowercase(),
+        Some(_) => return Err(TpapError::Malformed("extra_crypt")),
+    };
     let p = e.get("params").unwrap_or(&Value::Null);
     match kind.as_str() {
         "" => plain(),
@@ -1000,6 +1004,7 @@ mod tests {
         for bad in [
             json!({"type":"password_shadow","params":{"passwd_id":9}}),
             json!({"type":"rot13"}),
+            json!({"type":2}),
             json!({"type":"password_sha_with_salt","params":{}}),
         ] {
             assert!(account_passcode(Some(&bad), "u", "p", "").is_err(), "{bad}");

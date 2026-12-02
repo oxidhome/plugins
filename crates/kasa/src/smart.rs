@@ -307,7 +307,8 @@ fn tpap_failure(what: &str, e: tpap::TpapError) -> Failure {
 
 /// The configured account for a device bound to one, with the email
 /// spelled as the device's `owner` hash has it (as configured, or
-/// lowercased). Refused when the hash names another account.
+/// lowercased). Refused when the hash names another account, or is
+/// missing.
 fn bound_account<'a>(target: &Target<'a>) -> Result<(String, &'a str), Failure> {
     let (user, pass) = target.account.ok_or_else(|| {
         Failure::Auth(
@@ -317,7 +318,11 @@ fn bound_account<'a>(target: &Target<'a>) -> Result<(String, &'a str), Failure> 
     })?;
     let lower = user.trim().to_ascii_lowercase();
     match &target.scheme.owner {
-        None => Ok((user.to_string(), pass)),
+        // Bound devices name their account in discovery; one that asks for
+        // the account without naming it isn't sent a proof of it.
+        None => Err(Failure::Auth(
+            "TPAP: the device asks for a Kasa account but names none".into(),
+        )),
         Some(o) if o.eq_ignore_ascii_case(&tdp::owner_of(user)) => Ok((user.to_string(), pass)),
         Some(o) if o.eq_ignore_ascii_case(&tdp::owner_of(&lower)) => Ok((lower, pass)),
         Some(_) => Err(Failure::Auth(

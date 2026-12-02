@@ -335,6 +335,8 @@ pub struct FakeSmart {
     pub fail: Option<NetError>,
     /// Answer every write with this `error_code`.
     pub err_code: i64,
+    /// Name the bound account (`owner`) in discovery replies.
+    pub report_owner: bool,
     /// SMART requests received (decrypted).
     pub requests: Vec<Json>,
     /// Completed logins.
@@ -356,6 +358,7 @@ impl FakeSmart {
             account: None,
             fail: None,
             err_code: 0,
+            report_owner: true,
             requests: Vec::new(),
             handshakes: 0,
             rejected: 0,
@@ -384,7 +387,7 @@ impl FakeSmart {
             _ => 2,
         });
         r["mgt_encrypt_schm"]["http_port"] = json!(80);
-        if let Some((user, _)) = &self.account {
+        if let Some((user, _)) = self.account.as_ref().filter(|_| self.report_owner) {
             r["owner"] = json!(tdp::owner_of(user));
         }
         tdp::packet(

@@ -2173,3 +2173,14 @@ fn smart_devices_come_back_from_storage_without_discovery() {
     );
     assert!(matches!(r, CommandResult::OkWithState(_)), "{r:?}");
 }
+
+#[test]
+fn tpap_device_asking_for_the_account_without_an_owner_is_not_tried() {
+    let mut d = ep40m();
+    d.account = Some(("me@example.com".into(), "hunter2".into()));
+    d.report_owner = false;
+    let k = smart_discovered(&creds(), vec![(EP40M, d)]);
+    let d = &k.net.smart[&EP40M];
+    assert_eq!((d.handshakes, d.rejected), (0, 0), "no proof was sent");
+    assert!(k.host.logs.iter().any(|(_, m)| m.contains("names none")));
+}

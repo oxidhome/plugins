@@ -128,19 +128,14 @@ pub fn parse_reply(plain: &[u8]) -> Result<Value, SmartError> {
     let v: Value = serde_json::from_slice(plain).map_err(|_| SmartError::Malformed)?;
     // Only an explicit `error_code: 0` confirms a request.
     let outer = get_i64(&v, "error_code").ok_or(SmartError::Malformed)?;
-    for code in [
-        Some(outer),
-        // `control_child` nests the outlet's own reply: it must confirm too.
-        match v.pointer("/result/responseData") {
-            Some(rd) => Some(get_i64(rd, "error_code").ok_or(SmartError::Malformed)?),
-            None => None,
-        },
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if code != 0 {
-            return Err(SmartError::Device(code));
+    if outer != 0 {
+        return Err(SmartError::Device(outer));
+    }
+    // `control_child` nests the outlet's own reply: it must confirm too.
+    if let Some(rd) = v.pointer("/result/responseData") {
+        match get_i64(rd, "error_code").ok_or(SmartError::Malformed)? {
+            0 => {}
+            c => return Err(SmartError::Device(c)),
         }
     }
     Ok(v)

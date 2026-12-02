@@ -686,7 +686,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .find(|(id, p)| {
                 p.ident.mac.as_deref().is_some_and(|m| norm_mac(m) == mac)
                     && (p.ident.mac.as_deref() == Some(id.as_str())
-                        || ((p.smart.is_some() || d.smart.is_some()) && smart_capable(p.class)))
+                        || ((p.smart.is_some() || d.smart.is_some())
+                            && smart_capable(p.class)
+                            && d.class.is_some_and(smart_capable)))
             })
             .map(|(id, _)| id.clone())
     }
@@ -901,7 +903,9 @@ impl<H: Host, N: Net> Kasa<H, N> {
             return false;
         };
         let class = match p.class {
-            KasaClass::Plug | KasaClass::Switch if !s.children.is_empty() => KasaClass::Strip,
+            KasaClass::Plug | KasaClass::Switch if !bounded_children(&s.children).is_empty() => {
+                KasaClass::Strip
+            }
             KasaClass::Plug | KasaClass::Switch if s.brightness.is_some() => KasaClass::Dimmer,
             _ => return false,
         };

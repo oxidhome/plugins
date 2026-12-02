@@ -253,7 +253,8 @@ reuse), nothing more is sent there until discovery finds the device again.
   first, so a LAN host answering as a bound TPAP device (at its address, or as a new
   device on discovery) gets one transcript to brute-force the password offline, at a
   PBKDF2 cost it picks. The owner-hash check limits that to devices that claim the
-  configured account. Session keys and tokens live in memory only and are kept out of
+  configured account in discovery (a device that asks for the account without naming
+  one isn't tried). Session keys and tokens live in memory only and are kept out of
   logs and `Debug` output.
 - The IOT protocol has no authentication. Anyone on the LAN can switch these devices,
   and the plugin adds no protection.
@@ -388,7 +389,7 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
   - schedule motion reads fairly with ordinary polls, and settle expired motion holds
     outside the network budget;
   - escape `/` in device ids so a physical id can't collide with a generated child id;
-    - keep a stored device whose re-registration the host refuses at restore in the index
+  - keep a stored device whose re-registration the host refuses at restore in the index
     until it is explicitly retired;
   - track bulb brightness separately from power, so a confirmed `dimmer::set` before
     the first read is kept.
