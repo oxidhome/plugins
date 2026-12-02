@@ -372,9 +372,10 @@ impl MotionHold {
     }
 }
 
-/// Exponential backoff for failed motion polls.
+/// Exponential backoff, 1 s doubling to 30 s, for failed motion polls
+/// and live stream reopens.
 #[must_use]
-pub fn next_motion_backoff(current_ms: u64) -> u64 {
+pub fn next_backoff(current_ms: u64) -> u64 {
     (current_ms.saturating_mul(2)).clamp(MOTION_POLL_MS, MOTION_POLL_MAX_BACKOFF_MS)
 }
 
@@ -608,9 +609,9 @@ mod tests {
 
     #[test]
     fn backoff_doubles_up_to_the_cap() {
-        assert_eq!(next_motion_backoff(MOTION_POLL_MS), 2_000);
-        assert_eq!(next_motion_backoff(20_000), MOTION_POLL_MAX_BACKOFF_MS);
-        assert_eq!(next_motion_backoff(0), MOTION_POLL_MS);
+        assert_eq!(next_backoff(MOTION_POLL_MS), 2_000);
+        assert_eq!(next_backoff(20_000), MOTION_POLL_MAX_BACKOFF_MS);
+        assert_eq!(next_backoff(0), MOTION_POLL_MS);
     }
 
     #[test]

@@ -53,6 +53,10 @@ pub struct FakeHost {
     pub logs: Vec<(Level, String)>,
     /// Pipe writers taken: device, track and what was written.
     pub pipes: Vec<(String, u8, PipeLog)>,
+    /// Refuse taking pipe writers with this.
+    pub refuse_pipes: Option<Error>,
+    /// Fail every pipe write with this.
+    pub fail_pipe_writes: Option<Error>,
     pub fail_publish: bool,
     pub fail_storage_get: bool,
     pub refuse_register: bool,
@@ -85,10 +89,13 @@ impl FakeHost {
     }
 }
 
-struct FakePipe(PipeLog);
+struct FakePipe(PipeLog, Option<Error>);
 
 impl PipeSink for FakePipe {
     fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+        if let Some(e) = &self.1 {
+            return Err(e.clone());
+        }
         self.0.borrow_mut().0.push(data.to_vec());
         Ok(())
     }
@@ -164,9 +171,12 @@ impl Host for FakeHost {
         self.logs.push((level, message.to_string()));
     }
     fn pipe(&mut self, device: &str, track: u8) -> Result<Box<dyn PipeSink>, Error> {
+        if let Some(e) = &self.refuse_pipes {
+            return Err(e.clone());
+        }
         let log = PipeLog::default();
         self.pipes.push((device.to_string(), track, log.clone()));
-        Ok(Box::new(FakePipe(log)))
+        Ok(Box::new(FakePipe(log, self.fail_pipe_writes.clone())))
     }
 }
 
@@ -623,6 +633,10 @@ pub struct FakeCam {
     pub calls: Vec<(String, String, Json)>,
     /// The live stream body, served in chunks.
     pub stream: Vec<Vec<u8>>,
+    /// Fail opening the live stream with this.
+    pub stream_fail: Option<NetError>,
+    /// Live stream opens tried.
+    pub stream_opens: usize,
     pub jpeg: Vec<u8>,
     pub auth_seen: Vec<String>,
     /// `(port, pin key)` of every request.
@@ -913,6 +927,10 @@ impl Net for FakeNet {
         cam.auth_seen
             .push(req.header("Authorization").unwrap_or_default().to_string());
         cam.pins_seen.push((req.port, req.pin_key.clone()));
+        cam.stream_opens += 1;
+        if let Some(e) = &cam.stream_fail {
+            return Err(e.clone());
+        }
         Ok((
             HttpResponse {
                 status: 200,

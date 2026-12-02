@@ -1227,6 +1227,139 @@ fn stream_closes_when_demand_ends() {
     assert!(k.host.pipes.iter().all(|(_, _, log)| log.borrow().1));
 }
 
+/// One H.264 part, then nothing ready (the stream stays open for one
+/// pump), then the end of the stream.
+fn one_frame_then_drop() -> Vec<Vec<u8>> {
+    let mut body =
+        b"--data-boundary--\r\nContent-Type: video/x-h264\r\nContent-Length: 8\r\n\r\n".to_vec();
+    body.extend_from_slice(&[0, 0, 0, 1, 0x65, 1, 2, 3]);
+    vec![body, Vec::new()]
+}
+
+fn stream_opens(k: &Kasa<FakeHost, FakeNet>) -> usize {
+    k.net.cams[&CAM].stream_opens
+}
+
+fn stream_warnings(k: &Kasa<FakeHost, FakeNet>) -> usize {
+    k.host
+        .logs
+        .iter()
+        .filter(|(l, m)| matches!(l, Level::Warn) && m.contains("live stream"))
+        .count()
+}
+
+#[test]
+fn dropped_stream_reopens_after_a_backoff() {
+    let cam = FakeCam {
+        stream: one_frame_then_drop(),
+        ..FakeCam::basic()
+    };
+    let mut k = with_camera(&creds(), cam);
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    assert_eq!(stream_opens(&k), 1);
+    // The frame flows, then the stream drops.
+    k.tick();
+    assert!(k.streaming("CAM1"));
+    k.tick();
+    assert!(!k.streaming("CAM1"));
+    assert_eq!(stream_warnings(&k), 1);
+    k.net.advance(999);
+    k.tick();
+    assert_eq!(stream_opens(&k), 1, "backoff is 1 s");
+    k.net.advance(1);
+    k.tick();
+    assert_eq!(stream_opens(&k), 2);
+    assert!(k.streaming("CAM1"));
+    // Frames flow again, so the next drop is a new outage, warned
+    // again and retried after 1 s again.
+    k.tick();
+    assert!(k.streaming("CAM1"));
+    k.tick();
+    assert!(!k.streaming("CAM1"));
+    assert_eq!(stream_warnings(&k), 2);
+    k.net.advance(1_000);
+    k.tick();
+    assert_eq!(stream_opens(&k), 3);
+}
+
+#[test]
+fn failed_opens_back_off_to_30_s_and_warn_once() {
+    let cam = FakeCam {
+        stream_fail: Some(NetError::NotSent("refused".into())),
+        ..FakeCam::basic()
+    };
+    let mut k = with_camera(&creds(), cam);
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    assert_eq!(stream_opens(&k), 1);
+    for (n, delay) in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+        .into_iter()
+        .enumerate()
+    {
+        k.net.advance(delay - 1);
+        k.tick();
+        assert_eq!(stream_opens(&k), n + 1, "not before {delay} ms");
+        k.net.advance(1);
+        k.tick();
+        assert_eq!(stream_opens(&k), n + 2, "after {delay} ms");
+    }
+    assert_eq!(stream_warnings(&k), 1, "one warning per outage");
+}
+
+#[test]
+fn no_reopen_after_demand_ends() {
+    let cam = FakeCam {
+        stream_fail: Some(NetError::NotSent("refused".into())),
+        ..FakeCam::basic()
+    };
+    let mut k = with_camera(&creds(), cam);
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    k.on_demand_change(&cam_id, false);
+    for _ in 0..5 {
+        k.net.advance(30_000);
+        k.tick();
+    }
+    assert_eq!(stream_opens(&k), 1);
+}
+
+#[test]
+fn no_reopen_once_the_pipeline_is_gone() {
+    // Writes answer `unavailable`: the pipeline stopped.
+    let cam = FakeCam {
+        stream: one_frame_then_drop(),
+        ..FakeCam::basic()
+    };
+    let mut k = with_camera(&creds(), cam);
+    k.host.fail_pipe_writes = Some(Error::Unavailable("pipeline stopped".into()));
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    k.tick();
+    assert!(!k.streaming("CAM1"));
+    for _ in 0..5 {
+        k.net.advance(30_000);
+        k.tick();
+    }
+    assert_eq!(stream_opens(&k), 1);
+
+    // The pipeline refuses its pipes: the camera isn't even asked.
+    let mut k = with_camera(&creds(), FakeCam::basic());
+    k.host.refuse_pipes = Some(Error::Unavailable("no pipeline".into()));
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    for _ in 0..5 {
+        k.net.advance(30_000);
+        k.tick();
+    }
+    assert_eq!(stream_opens(&k), 0);
+    assert_eq!(stream_warnings(&k), 1);
+    // A new demand signal tries again.
+    k.host.refuse_pipes = None;
+    k.on_demand_change(&cam_id, true);
+    assert!(k.streaming("CAM1"));
+}
+
 #[test]
 fn queued_camera_toggles_run_in_order() {
     let mut k = with_camera(&creds(), FakeCam::basic());

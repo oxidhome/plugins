@@ -24,7 +24,7 @@ use crate::mapping::{
     energy_fields, led_fields, main_role, motion_fields, pan_tilt_fields, power_fields,
     switch_fields,
 };
-use crate::media::{self, StreamSession};
+use crate::media::{self, SessionEnd, StreamSession};
 use crate::platform::{Host, LocalNetwork, Net, NetError, UdpRecv};
 use crate::protocol::camera::{self, OnOffFeature, PtzCapability, PtzDirection, PtzPreset};
 use crate::protocol::discovery::{self, Discovered, KasaClass};
@@ -241,6 +241,8 @@ pub struct Kasa<H: Host, N: Net> {
     sweep: Option<Sweep>,
     next_discovery_ms: Option<u64>,
     streams: HashMap<String, StreamSession>,
+    /// Cameras whose pipeline wants data, by Kasa id.
+    demand: HashMap<String, Demand>,
     /// The adopted-device list changed and must be saved.
     dirty: bool,
     /// Replaying the stored list (nothing to save yet).
@@ -258,6 +260,26 @@ pub struct Kasa<H: Host, N: Net> {
     /// Warned that discovery sent nothing (no broadcast, and no sweep or
     /// every sweep probe refused).
     warned_no_broadcast: bool,
+}
+
+/// A camera whose pipeline wants data (`on-demand-change`).
+struct Demand {
+    /// The host device id.
+    device: String,
+    /// When to reopen the stream if it is closed.
+    retry_ms: u64,
+    /// The current reopen backoff; 0 while the stream is healthy.
+    backoff_ms: u64,
+    /// This outage was logged at `warn` already.
+    warned: bool,
+}
+
+/// Why a stream didn't open.
+enum StartError {
+    /// The pipeline refused its pipes: wait for a new demand signal.
+    Pipe(String),
+    /// The camera side failed: retry after the backoff.
+    Camera(String),
 }
 
 fn unavailable(msg: impl Into<String>) -> CommandResult {
@@ -282,6 +304,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             sweep: None,
             next_discovery_ms: None,
             streams: HashMap::new(),
+            demand: HashMap::new(),
             dirty: false,
             restoring: false,
             inventory_unread: false,
@@ -341,6 +364,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
     /// Closes the discovery socket and every stream.
     pub fn shutdown(&mut self) {
         self.net.udp_close();
+        self.demand.clear();
         for (_, mut s) in self.streams.drain() {
             s.close();
         }
@@ -1484,7 +1508,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
                     ));
                 }
                 p.cam.next_motion_ms = now + p.cam.motion_backoff_ms;
-                p.cam.motion_backoff_ms = camera::next_motion_backoff(p.cam.motion_backoff_ms);
+                p.cam.motion_backoff_ms = camera::next_backoff(p.cam.motion_backoff_ms);
                 p.cam.motion.settle(now);
             }
         }
@@ -2278,53 +2302,115 @@ impl<H: Host, N: Net> Kasa<H, N> {
     }
 
     /// `on-demand-change`: opens the camera's stream into the pipeline's
-    /// pipes while the host wants data, and closes it when it no longer
-    /// does.
+    /// pipes while the host wants data, reopening it with a backoff when
+    /// it drops or fails to open, and closes it when the host no longer
+    /// wants data.
     pub fn on_demand_change(&mut self, device: &str, active: bool) {
         let Some((kasa_id, Role::Camera)) = self.routes.get(device).cloned() else {
             return;
         };
         if !active {
+            self.demand.remove(&kasa_id);
             if let Some(mut s) = self.streams.remove(&kasa_id) {
                 s.close();
             }
             return;
         }
-        if self.streams.contains_key(&kasa_id) {
-            return;
-        }
-        if let Err(e) = self.start_stream(&kasa_id, device) {
-            self.log(Level::Warn, &format!("{kasa_id}: live stream: {e}"));
+        self.demand
+            .entry(kasa_id.clone())
+            .or_insert_with(|| Demand {
+                device: device.to_string(),
+                retry_ms: 0,
+                backoff_ms: 0,
+                warned: false,
+            });
+        if !self.streams.contains_key(&kasa_id) {
+            self.open_stream(&kasa_id);
         }
     }
 
-    fn start_stream(&mut self, kasa_id: &str, device: &str) -> Result<(), String> {
+    /// Opens a wanted camera's stream. On a camera-side failure the next
+    /// try waits out the backoff; once the pipeline itself refuses its
+    /// pipes, the plugin waits for a new demand signal instead.
+    fn open_stream(&mut self, kasa_id: &str) {
+        let Some(device) = self.demand.get(kasa_id).map(|d| d.device.clone()) else {
+            return;
+        };
+        match self.start_stream(kasa_id, &device) {
+            Ok(()) => {}
+            Err(StartError::Pipe(e)) => {
+                self.demand.remove(kasa_id);
+                self.log(Level::Warn, &format!("{kasa_id}: live stream: {e}"));
+            }
+            Err(StartError::Camera(e)) => self.stream_outage(kasa_id, &e),
+        }
+    }
+
+    /// Schedules the next reopen of a wanted stream, warning once per
+    /// outage.
+    fn stream_outage(&mut self, kasa_id: &str, why: &str) {
+        let now = self.net.monotonic_ms();
+        let Some(d) = self.demand.get_mut(kasa_id) else {
+            return;
+        };
+        d.backoff_ms = camera::next_backoff(d.backoff_ms);
+        d.retry_ms = now + d.backoff_ms;
+        let first = !std::mem::replace(&mut d.warned, true);
+        let (level, msg) = if first {
+            (
+                Level::Warn,
+                format!("{kasa_id}: live stream: {why}; reopening"),
+            )
+        } else {
+            (
+                Level::Debug,
+                format!("{kasa_id}: live stream still down: {why}"),
+            )
+        };
+        self.log(level, &msg);
+    }
+
+    fn start_stream(&mut self, kasa_id: &str, device: &str) -> Result<(), StartError> {
         let (user, pass) = self
             .cfg
             .credentials()
             .map(|(u, p)| (u.to_string(), p.to_string()))
-            .ok_or_else(|| CamError::NoCredentials.to_string())?;
+            .ok_or_else(|| StartError::Camera(CamError::NoCredentials.to_string()))?;
         let host = self
             .devices
             .get(kasa_id)
             .and_then(Physical::host)
-            .ok_or("device is gone or its address is stale")?;
-        let req = multipart::stream_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass))
-            .pinned_to(kasa_id);
-        let (head, body) = self
-            .net
-            .https_stream(&req, multipart::STREAM_CONNECT_TIMEOUT_MS)
-            .map_err(|e| e.to_string())?;
-        let boundary = multipart::boundary_from_response(&head).map_err(|e| e.to_string())?;
+            .ok_or_else(|| StartError::Camera("device is gone or its address is stale".into()))?;
+        // The pipes first: when the pipeline is gone, the camera isn't
+        // asked for a stream nobody can take.
         let mut video = self
             .host
             .pipe(device, media::VIDEO_TRACK)
-            .map_err(|e| format!("video pipe: {e:?}"))?;
-        let audio = match self.host.pipe(device, media::AUDIO_TRACK) {
+            .map_err(|e| StartError::Pipe(format!("video pipe: {e:?}")))?;
+        let mut audio = match self.host.pipe(device, media::AUDIO_TRACK) {
             Ok(a) => a,
             Err(e) => {
                 video.close();
-                return Err(format!("audio pipe: {e:?}"));
+                return Err(StartError::Pipe(format!("audio pipe: {e:?}")));
+            }
+        };
+        let req = multipart::stream_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass))
+            .pinned_to(kasa_id);
+        let opened = self
+            .net
+            .https_stream(&req, multipart::STREAM_CONNECT_TIMEOUT_MS)
+            .map_err(|e| e.to_string())
+            .and_then(|(head, body)| {
+                multipart::boundary_from_response(&head)
+                    .map(|b| (b, body))
+                    .map_err(|e| e.to_string())
+            });
+        let (boundary, body) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                video.close();
+                audio.close();
+                return Err(StartError::Camera(e));
             }
         };
         let mut seeds = [0u8; 16];
@@ -2343,19 +2429,56 @@ impl<H: Host, N: Net> Kasa<H, N> {
         Ok(())
     }
 
+    /// Pumps open streams, and reopens wanted ones whose backoff is over.
     fn pump_streams(&mut self) {
         let now = self.net.monotonic_ms();
         let mut ended = Vec::new();
         for (id, s) in &mut self.streams {
-            if let Err(e) = s.pump(now) {
-                ended.push((id.clone(), e));
+            match s.pump(now) {
+                // Frames are flowing: the outage, if any, is over.
+                Ok(()) if s.parts > 0 => {
+                    if let Some(d) = self.demand.get_mut(id) {
+                        d.backoff_ms = 0;
+                        d.warned = false;
+                    }
+                }
+                Ok(()) => {}
+                Err(e) => ended.push((id.clone(), e)),
             }
         }
         for (id, e) in ended {
             if let Some(mut s) = self.streams.remove(&id) {
                 s.close();
             }
-            self.log(Level::Warn, &format!("{id}: live stream ended: {e}"));
+            if matches!(e, SessionEnd::Pipe(_)) {
+                // The pipeline stopped, failed or was replaced: wait for
+                // the host to want data again.
+                self.demand.remove(&id);
+                self.log(Level::Warn, &format!("{id}: live stream ended: {e}"));
+            } else {
+                self.stream_outage(&id, &format!("ended: {e}"));
+            }
+        }
+        let due: Vec<String> = self
+            .demand
+            .iter()
+            .filter(|(id, d)| d.retry_ms <= now && !self.streams.contains_key(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if self.over_budget() {
+                break;
+            }
+            let routed = self
+                .demand
+                .get(&id)
+                .is_some_and(|d| self.routes.contains_key(&d.device));
+            if routed {
+                self.open_stream(&id);
+            } else {
+                // The camera was removed.
+                self.demand.remove(&id);
+            }
         }
     }
 

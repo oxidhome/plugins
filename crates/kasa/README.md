@@ -332,8 +332,10 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
    and 1.
 9. **Closed (9.1, oxidhome/oxidhome#252).** `on-demand-change` opens the camera's single
    stream connection when the first consumer comes and closes it 10 s after the last one
-   left. A stream that ends while consumers remain isn't reopened until the next
-   `on-demand-change`.
+   left. A stream that drops or fails to open while consumers remain is reopened on the
+   tick, backing off from 1 s to 30 s (reset once frames flow again), with one warning
+   per outage. When the pipeline itself is gone (its pipes or writes answer an error
+   other than a refused packet), the plugin waits for the next `on-demand-change`.
 10. **Closed (9.1, oxidhome/oxidhome#254).** The host ingests RTP, so the plugin writes
     pre-framed RTP from its own packetizer (FU-A, MTU 1400; PCMU 160-sample packets),
     passed through unchanged. It stamps arrival time, as the Scrypted plugin does. The
@@ -373,7 +375,6 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
 - Snapshot fallback: return the last good JPEG for up to 10 minutes when the camera is
   slow, as the Scrypted plugin does.
 - Sinks (RTSP, WebRTC) once the host serves them (OxidHome 9.5/9.6).
-- Reopen a camera stream that ends while consumers remain (gap 9).
 - Cache SPS/PPS per camera for a fast stream start, once the pipeline can take it.
 - Energy meters on individual strip outlets (HS300). Needs `context.child_ids` on the
   `emeter` calls.
