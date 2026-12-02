@@ -2462,13 +2462,16 @@ impl<H: Host, N: Net> Kasa<H, N> {
                 self.stream_outage(&id, &format!("ended: {e}"));
             }
         }
-        let due: Vec<String> = self
+        // Most overdue first, as for polls, so a reopen the tick budget
+        // deferred goes ahead next tick.
+        let mut due: Vec<(u64, String)> = self
             .demand
             .iter()
             .filter(|(id, d)| d.retry_ms <= now && !self.streams.contains_key(*id))
-            .map(|(id, _)| id.clone())
+            .map(|(id, d)| (d.retry_ms, id.clone()))
             .collect();
-        for id in due {
+        due.sort();
+        for (_, id) in due {
             if self.over_budget() {
                 break;
             }
