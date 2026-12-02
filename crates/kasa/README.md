@@ -66,7 +66,10 @@ An IOT reply moves it back.
   then the factory defaults, so nothing is sent for a credential that doesn't match.
   TPAP uses the MAC-derived default passcode on unbound devices (`pake` 0) and the
   account on bound ones (`pake` 2, with the `extra_crypt` transforms the device asks
-  for); a device whose `owner` hash doesn't match `kasa_username` is not tried.
+  for); a device whose `owner` hash doesn't match `kasa_username` is not tried. The
+  device picks the PBKDF2 iteration count: below 1,000 or above 100,000 the login stops
+  before anything derived from the passcode is sent (a warning names the count;
+  commands return `unavailable`), and each login logs the count at debug level.
 - **Sessions** live in memory, reused until the device's timeout (less a minute). An
   expired session (KLAP HTTP 403, a TPAP session `error_code`) gets one new login and
   the request is sent once more; it hadn't run.
@@ -252,9 +255,11 @@ reuse), nothing more is sent there until discovery finds the device again.
   proved it knows the same hash. TPAP is a PAKE, but the client sends its confirmation
   first, so a LAN host answering as a bound TPAP device (at its address, or as a new
   device on discovery) gets one transcript to brute-force the password offline, at a
-  PBKDF2 cost it picks. The owner-hash check limits that to devices that claim the
-  configured account in discovery (a device that asks for the account without naming
-  one isn't tried). Session keys and tokens live in memory only and are kept out of
+  PBKDF2 cost it picks. The plugin refuses a cost below 1,000 iterations, so that
+  transcript costs at least 1,000 PBKDF2-SHA256 rounds per guess; a weak password is
+  still at risk. The owner-hash check limits that to devices that claim the configured
+  account in discovery (a device that asks for the account without naming one isn't
+  tried). Session keys and tokens live in memory only and are kept out of
   logs and `Debug` output.
 - The IOT protocol has no authentication. Anyone on the LAN can switch these devices,
   and the plugin adds no protection.
@@ -380,8 +385,9 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
     energy meters (`get_energy_usage`): not modeled.
   - KLAP v1 and the TPAP `extra_crypt` transforms are tested against known answers
     only, not hardware.
-  - A device that answers the 9999 probe but refuses TCP 9999 would flip between IOT
-    and KLAP on each discovery run; observed firmware closes both together.
+  - Protocol flip-flop (left as is until seen on hardware): a device that answers the
+    9999 probe but refuses TCP 9999 would flip between IOT and KLAP on each discovery
+    run; observed firmware closes both together.
   - Batch the poll's reads into one `multipleRequest`.
 - Review round 3 follow-ups:
   - bound the camera command queue by the host's pending-command limit (64, 5 min expiry)

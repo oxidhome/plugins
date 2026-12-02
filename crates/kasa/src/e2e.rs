@@ -1955,6 +1955,62 @@ fn tpap_rejected_passcode_backs_off() {
 }
 
 #[test]
+fn tpap_login_below_the_pbkdf2_floor_is_refused_before_the_passcode() {
+    let mut d = ep40m();
+    d.account = Some(("me@example.com".into(), "hunter2".into()));
+    d.iterations = 999;
+    let mut k = smart_discovered(&creds(), vec![(EP40M, d)]);
+    let dev = id(&k, "EP40MID");
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c1",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(true))],
+        ),
+    );
+    assert!(
+        matches!(&r, CommandResult::Err(Error::Unavailable(m)) if m.contains("999 PBKDF2 iterations")),
+        "{r:?}"
+    );
+    let d = &k.net.smart[&EP40M];
+    assert_eq!(d.shares, 0, "nothing derived from the passcode was sent");
+    assert_eq!((d.rejected, d.handshakes), (0, 0));
+    assert!(
+        k.host
+            .logs
+            .iter()
+            .any(|(l, m)| *l == Level::Warn && m.contains("999 PBKDF2 iterations")),
+        "{:?}",
+        k.host.logs
+    );
+    no_secrets_logged(&k);
+}
+
+#[test]
+fn tpap_login_at_the_pbkdf2_floor_is_accepted_and_logged() {
+    let mut d = ep40m();
+    d.account = Some(("me@example.com".into(), "hunter2".into()));
+    d.iterations = 1_000;
+    let mut k = smart_discovered(&creds(), vec![(EP40M, d)]);
+    let pump = id(&k, "EP40MID/outlet-EP40MID00");
+    let r = k.execute_command(&pump, &cmd("c1", cap::SWITCH, "toggle", vec![]));
+    assert_eq!(bool_field(&r, "state"), Some(false), "{r:?}");
+    assert_eq!(k.net.smart[&EP40M].handshakes, 1);
+    // Logged once per login, not per request.
+    let logged: Vec<_> = k
+        .host
+        .logs
+        .iter()
+        .filter(|(_, m)| m.contains("TPAP login with 1000 PBKDF2 iterations"))
+        .collect();
+    assert_eq!(logged.len(), 1, "{:?}", k.host.logs);
+    assert_eq!(logged[0].0, Level::Debug);
+    no_secrets_logged(&k);
+}
+
+#[test]
 fn a_device_on_both_protocols_stays_on_iot_until_it_fails() {
     let mut iot = dimmer();
     iot.sysinfo["mac"] = json!("AA:BB:CC:00:00:01");

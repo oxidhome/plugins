@@ -46,6 +46,10 @@ use super::json::{get_i64, get_str, get_u32};
 
 /// The login endpoint.
 pub const LOGIN_PATH: &str = "/";
+/// Fewest PBKDF2 iterations accepted from a device. The device picks the
+/// count, and a host answering as a bound device gets one transcript to
+/// brute-force the account password offline at that cost.
+pub const MIN_ITERATIONS: u32 = 1_000;
 /// Most PBKDF2 iterations accepted from a device (each poll's handshake
 /// pays for them).
 pub const MAX_ITERATIONS: u32 = 100_000;
@@ -246,12 +250,19 @@ pub fn parse_register(v: &Value) -> Result<Register, TpapError> {
             .ok_or(TpapError::Malformed(k))
     };
     // Defaults only for absent fields: a value that is present but not
-    // what the plugin takes is refused before it costs a login attempt.
+    // what the plugin takes is refused before it costs a login attempt
+    // (nothing derived from the passcode has been sent yet).
     let iterations = match r.get("iterations") {
         None => 10_000,
-        Some(_) => get_u32(r, "iterations")
-            .filter(|i| (1..=MAX_ITERATIONS).contains(i))
-            .ok_or_else(|| TpapError::Unsupported("that iteration count".into()))?,
+        Some(_) => match get_u32(r, "iterations") {
+            Some(i) if (MIN_ITERATIONS..=MAX_ITERATIONS).contains(&i) => i,
+            Some(i) => {
+                return Err(TpapError::Unsupported(format!(
+                    "{i} PBKDF2 iterations (outside {MIN_ITERATIONS}..={MAX_ITERATIONS})"
+                )));
+            }
+            None => return Err(TpapError::Unsupported("that iteration count".into())),
+        },
     };
     let cipher_ok = r.get("encryption").is_none_or(|_| {
         get_str(r, "encryption").is_some_and(|c| c.to_ascii_lowercase().replace('-', "_") == CIPHER)
@@ -624,6 +635,7 @@ pub fn finish(proof: &Proof, v: &Value, now_ms: u64) -> Result<Session, TpapErro
         seq: get_u32(r, "start_seq").unwrap_or(1),
         key,
         nonce,
+        login_iterations: None,
         expires_ms: now_ms.saturating_add(expiry.saturating_sub(60).max(60).saturating_mul(1000)),
     })
 }
@@ -662,6 +674,9 @@ pub struct Session {
     nonce: [u8; 12],
     /// Monotonic time after which the session is not used again.
     pub expires_ms: u64,
+    /// The PBKDF2 iteration count the device asked for at this login,
+    /// until the caller takes it for its log.
+    pub login_iterations: Option<u32>,
 }
 
 impl std::fmt::Debug for Session {
@@ -938,7 +953,7 @@ mod tests {
             json!("8C6976E5B5410415BDE908BD4DEE15DFB167A9C873FC4BB8A81F6F2AB448A918")
         );
         let reg = json!({"error_code":0,"result":{"dev_salt":"AAEC","dev_random":"AAEC",
-            "dev_share":"AAEC","iterations":100,"encryption":"aes_128_ccm","cipher_suites":1}});
+            "dev_share":"AAEC","iterations":1000,"encryption":"aes_128_ccm","cipher_suites":1}});
         assert!(parse_register(&reg).is_ok());
         let mut chacha = reg.clone();
         chacha["result"]["encryption"] = json!("chacha20_poly1305");
@@ -946,12 +961,29 @@ mod tests {
             parse_register(&chacha),
             Err(TpapError::Unsupported(_))
         ));
-        let mut slow = reg.clone();
-        slow["result"]["iterations"] = json!(MAX_ITERATIONS + 1);
-        assert!(matches!(
-            parse_register(&slow),
-            Err(TpapError::Unsupported(_))
-        ));
+        // The device picks the PBKDF2 cost: refused outside
+        // MIN_ITERATIONS..=MAX_ITERATIONS, naming the count it asked for.
+        for (n, ok) in [
+            (MIN_ITERATIONS - 1, false),
+            (MIN_ITERATIONS, true),
+            (MAX_ITERATIONS, true),
+            (MAX_ITERATIONS + 1, false),
+            (0, false),
+        ] {
+            let mut r = reg.clone();
+            r["result"]["iterations"] = json!(n);
+            match parse_register(&r) {
+                Ok(p) => assert!(ok && p.iterations == n, "{n}"),
+                Err(TpapError::Unsupported(m)) => {
+                    assert!(
+                        !ok && m.contains(&format!("{n} PBKDF2 iterations")),
+                        "{n}: {m}"
+                    );
+                }
+                Err(e) => panic!("{n}: {e}"),
+            }
+        }
+        assert_eq!(MIN_ITERATIONS, 1_000);
         for (k, v) in [
             ("iterations", json!("many")),
             ("encryption", json!(["aes_128_ccm"])),

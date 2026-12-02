@@ -343,6 +343,10 @@ pub struct FakeSmart {
     pub handshakes: usize,
     /// Failed TPAP logins (the real device locks out after 15).
     pub rejected: usize,
+    /// PBKDF2 iterations the TPAP device asks for in `pake_register`.
+    pub iterations: u32,
+    /// TPAP `pake_share` requests received.
+    pub shares: usize,
     login: Option<Login>,
     session: Option<ServerSession>,
 }
@@ -362,6 +366,8 @@ impl FakeSmart {
             requests: Vec::new(),
             handshakes: 0,
             rejected: 0,
+            iterations: tpap::MIN_ITERATIONS,
+            shares: 0,
             login: None,
             session: None,
         }
@@ -501,7 +507,7 @@ impl FakeSmart {
                     None => tpap::default_passcode(&self.mac()).expect("MAC"),
                 };
                 let salt = [7u8; 16];
-                let (w0, w1) = tpap::derive_w(&passcode, &salt, 100);
+                let (w0, w1) = tpap::derive_w(&passcode, &salt, self.iterations);
                 let y = tpap::verifier::scalar([3; 32]);
                 let user_random = B64
                     .decode(p["user_random"].as_str().unwrap_or_default())
@@ -516,9 +522,10 @@ impl FakeSmart {
                 json!({"error_code": 0, "result": {
                     "dev_salt": B64.encode(salt), "dev_random": B64.encode(dev_random),
                     "dev_share": B64.encode(tpap::verifier::share(&w0, &y)),
-                    "iterations": 100, "encryption": "aes_128_ccm", "cipher_suites": 1}})
+                    "iterations": self.iterations, "encryption": "aes_128_ccm", "cipher_suites": 1}})
             }
             "pake_share" => {
+                self.shares += 1;
                 let Some(Login::Tpap { w0, w1, y, ctx }) = self.login.take() else {
                     return json!({"error_code": -1});
                 };

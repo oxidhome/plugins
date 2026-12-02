@@ -1183,6 +1183,12 @@ impl<H: Host, N: Net> Kasa<H, N> {
             return result;
         };
         p.session = session;
+        if let Some(smart::Session::Tpap(s)) = &mut p.session
+            && let Some(n) = s.login_iterations.take()
+        {
+            let msg = format!("{}: TPAP login with {n} PBKDF2 iterations", p.ident.name);
+            self.host.log(Level::Debug, &msg);
+        }
         match &result {
             Err(Failure::Auth(m)) if p.auth_retry_ms <= now => {
                 p.auth_backoff_ms =

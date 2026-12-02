@@ -376,7 +376,10 @@ fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Sess
     let proof = tpap::prove(&secret, &reg, &user_random, &x)
         .map_err(|e| tpap_failure("TPAP pake_register", e))?;
     let share = json_step(net, target, &tpap::share_request(&proof), "TPAP pake_share")?;
-    tpap::finish(&proof, &share, net.monotonic_ms()).map_err(|e| tpap_failure("TPAP pake_share", e))
+    let mut session = tpap::finish(&proof, &share, net.monotonic_ms())
+        .map_err(|e| tpap_failure("TPAP pake_share", e))?;
+    session.login_iterations = Some(reg.iterations);
+    Ok(session)
 }
 
 /// A transport failure on the request itself.
