@@ -436,7 +436,7 @@ dependencies = [
 [[package]]
 name = "oxidhome-manifest"
 version = "0.1.0"
-source = "git+https://github.com/oxidhome/oxidhome?rev=637bff9dd002fb35df2fcf25894e2682a909ebec#637bff9dd002fb35df2fcf25894e2682a909ebec"
+source = "git+https://github.com/oxidhome/oxidhome?rev=fe4021c617f21e68caecf5a97a0ec6b7ae4fcfdd#fe4021c617f21e68caecf5a97a0ec6b7ae4fcfdd"
 dependencies = [
  "ipnet",
  "semver",
@@ -448,7 +448,7 @@ dependencies = [
 [[package]]
 name = "oxidhome-sdk"
 version = "0.1.0"
-source = "git+https://github.com/oxidhome/oxidhome?rev=637bff9dd002fb35df2fcf25894e2682a909ebec#637bff9dd002fb35df2fcf25894e2682a909ebec"
+source = "git+https://github.com/oxidhome/oxidhome?rev=fe4021c617f21e68caecf5a97a0ec6b7ae4fcfdd#fe4021c617f21e68caecf5a97a0ec6b7ae4fcfdd"
 dependencies = [
  "oxidhome-wit",
  "serde",
@@ -469,7 +469,7 @@ dependencies = [
 [[package]]
 name = "oxidhome-wit"
 version = "0.1.0"
-source = "git+https://github.com/oxidhome/oxidhome?rev=637bff9dd002fb35df2fcf25894e2682a909ebec#637bff9dd002fb35df2fcf25894e2682a909ebec"
+source = "git+https://github.com/oxidhome/oxidhome?rev=fe4021c617f21e68caecf5a97a0ec6b7ae4fcfdd#fe4021c617f21e68caecf5a97a0ec6b7ae4fcfdd"
 dependencies = [
  "wit-bindgen",
 ]

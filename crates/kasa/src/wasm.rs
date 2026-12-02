@@ -19,8 +19,7 @@
 //!   plugs through the same client, bodies capped like TCP 9999 frames.
 //! - Randomness from `wasi:random/random` (`getrandom`), for KLAP seeds
 //!   and SPAKE2+ secrets.
-//! - `host-media`: the import is wired, but the host answers
-//!   `unavailable` until Phase 9.
+//! - `host-media`: the camera's pipe writers, from its pipeline's handle.
 //!
 //! The host checks every connect, send and request against the granted
 //! network rules. The import calls only work inside a component;
@@ -33,17 +32,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{Command, CommandResult, DeviceInfo};
 use oxidhome_sdk::bindings::oxidhome::plugin::events::{Event, EventPayload, StateChange};
-use oxidhome_sdk::bindings::oxidhome::plugin::host_media;
 use oxidhome_sdk::bindings::oxidhome::plugin::logging::{self, Level};
 use oxidhome_sdk::bindings::oxidhome::plugin::types::{Error, KeyValue, Value};
 use oxidhome_sdk::streaming::discovery::{self, DiscoverySocket, LocalNetwork};
 use oxidhome_sdk::streaming::http::{self, BodyReader, StreamingResponse};
-use oxidhome_sdk::streaming::media::{MediaPipeline as WitPipeline, PipeWriter};
+use oxidhome_sdk::streaming::media::{self, MediaPipeline, PipeWriter};
 use oxidhome_sdk::streaming::wasi::http::types::ErrorCode;
 use oxidhome_sdk::{Plugin, StreamingPlugin, host};
 
 use crate::kasa::Kasa;
-use crate::media::{self, PluginPipeConfig};
 use crate::platform::{ByteStream, Host, Net, NetError, PipeSink, UdpRecv};
 use crate::protocol::camera::SNAPSHOT_MAX_BYTES;
 use crate::protocol::http::{HttpRequest, HttpResponse, Method};
@@ -108,9 +105,9 @@ impl Host for WasiHost {
     fn log(&mut self, level: Level, message: &str) {
         logging::log(level, message);
     }
-    fn open_pipe(&mut self, config: PluginPipeConfig) -> Result<Box<dyn PipeSink>, Error> {
-        // `unavailable` from the host until OxidHome Phase 9.
-        let writer = host_media::open_pipe(media::to_wit_pipe_config(&config))?;
+    fn pipe(&mut self, device: &str, track: u8) -> Result<Box<dyn PipeSink>, Error> {
+        // Dropping the handle leaves the pipeline running.
+        let writer = media::pipeline(device)?.pipe(track)?;
         Ok(Box::new(WasiPipe(Some(writer))))
     }
 }
@@ -463,9 +460,12 @@ impl Plugin for KasaPlugin {
 }
 
 impl StreamingPlugin for KasaPlugin {
-    /// Not called by the host yet (Phase 9).
-    fn setup_pipeline(&mut self, device: String) -> Result<WitPipeline, String> {
-        self.0.setup_pipeline(&device).map(|p| media::to_wit(&p))
+    fn setup_pipeline(&mut self, device: String) -> Result<MediaPipeline, String> {
+        self.0.setup_pipeline(&device)
+    }
+
+    fn on_demand_change(&mut self, device: String, active: bool) {
+        self.0.on_demand_change(&device, active);
     }
 }
 

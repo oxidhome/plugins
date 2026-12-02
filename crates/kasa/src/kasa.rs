@@ -24,7 +24,7 @@ use crate::mapping::{
     energy_fields, led_fields, main_role, motion_fields, pan_tilt_fields, power_fields,
     switch_fields,
 };
-use crate::media::{self, MediaPipeline, StreamSession};
+use crate::media::{self, StreamSession};
 use crate::platform::{Host, LocalNetwork, Net, NetError, UdpRecv};
 use crate::protocol::camera::{self, OnOffFeature, PtzCapability, PtzDirection, PtzPreset};
 use crate::protocol::discovery::{self, Discovered, KasaClass};
@@ -40,6 +40,7 @@ use crate::smart::{self, Failure};
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{Command, CommandResult};
 use oxidhome_sdk::bindings::oxidhome::plugin::logging::Level;
 use oxidhome_sdk::bindings::oxidhome::plugin::types::{Error, KeyValue, Value};
+use oxidhome_sdk::streaming::media::MediaPipeline;
 
 /// Storage key of the adopted-device index (a JSON array of ids); each
 /// device's record sits under [`record_key`].
@@ -2263,23 +2264,41 @@ impl<H: Host, N: Net> Kasa<H, N> {
 
     // ── Streams ───────────────────────────────────────────────────────
 
-    /// `setup-pipeline`: describes the camera's pipeline and opens the
-    /// stream feeding it.
+    /// `setup-pipeline`: describes the camera's pipeline. The stream
+    /// feeding it opens on [`Self::on_demand_change`].
     ///
     /// # Errors
     ///
     /// A message for the host.
-    pub fn setup_pipeline(&mut self, device: &str) -> Result<MediaPipeline, String> {
-        let Some((kasa_id, Role::Camera)) = self.routes.get(device).cloned() else {
-            return Err(format!("{device} is not a Kasa camera of this plugin"));
-        };
-        if !self.streams.contains_key(&kasa_id) {
-            self.start_stream(&kasa_id)?;
+    pub fn setup_pipeline(&self, device: &str) -> Result<MediaPipeline, String> {
+        match self.routes.get(device) {
+            Some((_, Role::Camera)) => Ok(media::camera_pipeline()),
+            _ => Err(format!("{device} is not a Kasa camera of this plugin")),
         }
-        Ok(media::camera_pipeline(&kasa_id))
     }
 
-    fn start_stream(&mut self, kasa_id: &str) -> Result<(), String> {
+    /// `on-demand-change`: opens the camera's stream into the pipeline's
+    /// pipes while the host wants data, and closes it when it no longer
+    /// does.
+    pub fn on_demand_change(&mut self, device: &str, active: bool) {
+        let Some((kasa_id, Role::Camera)) = self.routes.get(device).cloned() else {
+            return;
+        };
+        if !active {
+            if let Some(mut s) = self.streams.remove(&kasa_id) {
+                s.close();
+            }
+            return;
+        }
+        if self.streams.contains_key(&kasa_id) {
+            return;
+        }
+        if let Err(e) = self.start_stream(&kasa_id, device) {
+            self.log(Level::Warn, &format!("{kasa_id}: live stream: {e}"));
+        }
+    }
+
+    fn start_stream(&mut self, kasa_id: &str, device: &str) -> Result<(), String> {
         let (user, pass) = self
             .cfg
             .credentials()
@@ -2297,16 +2316,15 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .https_stream(&req, multipart::STREAM_CONNECT_TIMEOUT_MS)
             .map_err(|e| e.to_string())?;
         let boundary = multipart::boundary_from_response(&head).map_err(|e| e.to_string())?;
-        let video = self
+        let mut video = self
             .host
-            .open_pipe(media::video_pipe_config())
-            .map_err(|e| format!("open-pipe: {e:?}"))?;
-        let mut video = video;
-        let audio = match self.host.open_pipe(media::audio_pipe_config()) {
+            .pipe(device, media::VIDEO_TRACK)
+            .map_err(|e| format!("video pipe: {e:?}"))?;
+        let audio = match self.host.pipe(device, media::AUDIO_TRACK) {
             Ok(a) => a,
             Err(e) => {
                 video.close();
-                return Err(format!("open-pipe: {e:?}"));
+                return Err(format!("audio pipe: {e:?}"));
             }
         };
         let mut seeds = [0u8; 16];

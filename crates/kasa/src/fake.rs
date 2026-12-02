@@ -12,7 +12,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value as Json, json};
 
-use crate::media::PluginPipeConfig;
 use crate::platform::{ByteStream, Host, LocalNetwork, Net, NetError, PipeSink, UdpRecv};
 use crate::protocol::http::{HttpRequest, HttpResponse};
 use crate::protocol::tdp::{self, Transport};
@@ -52,7 +51,8 @@ pub struct FakeHost {
     pub completed: Vec<(String, CommandResult)>,
     pub blobs: Vec<(String, Vec<u8>, String)>,
     pub logs: Vec<(Level, String)>,
-    pub pipes: Vec<(PluginPipeConfig, PipeLog)>,
+    /// Pipe writers taken: device, track and what was written.
+    pub pipes: Vec<(String, u8, PipeLog)>,
     pub fail_publish: bool,
     pub fail_storage_get: bool,
     pub refuse_register: bool,
@@ -163,9 +163,9 @@ impl Host for FakeHost {
     fn log(&mut self, level: Level, message: &str) {
         self.logs.push((level, message.to_string()));
     }
-    fn open_pipe(&mut self, config: PluginPipeConfig) -> Result<Box<dyn PipeSink>, Error> {
+    fn pipe(&mut self, device: &str, track: u8) -> Result<Box<dyn PipeSink>, Error> {
         let log = PipeLog::default();
-        self.pipes.push((config, log.clone()));
+        self.pipes.push((device.to_string(), track, log.clone()));
         Ok(Box::new(FakePipe(log)))
     }
 }

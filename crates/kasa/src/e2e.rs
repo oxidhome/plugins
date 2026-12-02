@@ -1039,7 +1039,7 @@ fn camera_requests_pin_the_certificate_by_device() {
         &cmd("snap", &Ext::CameraControl.key(), "snapshot", vec![]),
     );
     k.tick();
-    k.setup_pipeline(&cam_id).unwrap();
+    k.on_demand_change(&cam_id, true);
     let seen = &k.net.cams[&CAM].pins_seen;
     let key = |port: u16| Some(format!("CAM1-{port}"));
     assert!(seen.iter().all(|(port, k)| *k == key(*port)), "{seen:?}");
@@ -1161,7 +1161,7 @@ fn motion_polling_holds_and_pauses_in_privacy() {
 }
 
 #[test]
-fn stream_pipeline_pumps_rtp_into_pipes() {
+fn stream_opens_on_demand_and_pumps_rtp_into_pipes() {
     let mut cam = FakeCam::basic();
     let mut body =
         b"--data-boundary--\r\nContent-Type: video/x-h264\r\nContent-Length: 8\r\n\r\n".to_vec();
@@ -1173,11 +1173,9 @@ fn stream_pipeline_pumps_rtp_into_pipes() {
     cam.stream = vec![body];
     let mut k = with_camera(&creds(), cam);
     let cam_id = id(&k, "CAM1");
-    let p = k.setup_pipeline(&cam_id).unwrap();
-    assert!(matches!(
-        p.activation,
-        crate::media::ActivationPolicy::OnDemand
-    ));
+    k.setup_pipeline(&cam_id).unwrap();
+    assert!(!k.streaming("CAM1"), "nothing opens before demand");
+    k.on_demand_change(&cam_id, true);
     assert!(k.streaming("CAM1"));
     // Stream auth: base64(password) as the password.
     assert_eq!(
@@ -1185,22 +1183,48 @@ fn stream_pipeline_pumps_rtp_into_pipes() {
         "Basic bWVAZXhhbXBsZS5jb206YUhWdWRHVnlNZz09"
     );
     k.tick();
-    assert_eq!(k.host.pipes.len(), 2);
+    let tracks: Vec<_> = k
+        .host
+        .pipes
+        .iter()
+        .map(|(d, t, _)| (d.as_str(), *t))
+        .collect();
+    assert_eq!(tracks, [(cam_id.as_str(), 0), (cam_id.as_str(), 1)]);
     assert_eq!(
-        k.host.pipes[0].1.borrow().0.len(),
+        k.host.pipes[0].2.borrow().0.len(),
         1,
         "one video RTP packet"
     );
     assert_eq!(
-        k.host.pipes[1].1.borrow().0.len(),
+        k.host.pipes[1].2.borrow().0.len(),
         1,
         "one audio RTP packet"
     );
     // The fake stream then closes: the session ends and the pipes close.
     k.tick();
     assert!(!k.streaming("CAM1"));
-    assert!(k.host.pipes[0].1.borrow().1);
+    assert!(k.host.pipes[0].2.borrow().1);
     assert!(k.setup_pipeline(&id(&k, "CAM1/siren")).is_err());
+}
+
+#[test]
+fn stream_closes_when_demand_ends() {
+    let mut cam = FakeCam::basic();
+    // Stays open: the stream is never at its end.
+    cam.stream = vec![Vec::new(); 8];
+    let mut k = with_camera(&creds(), cam);
+    let cam_id = id(&k, "CAM1");
+    let siren = id(&k, "CAM1/siren");
+    k.on_demand_change(&siren, true);
+    assert!(k.host.pipes.is_empty(), "not a camera");
+    k.on_demand_change(&cam_id, true);
+    k.on_demand_change(&cam_id, true);
+    assert_eq!(k.host.pipes.len(), 2, "a second signal opens nothing");
+    k.tick();
+    assert!(k.streaming("CAM1"));
+    k.on_demand_change(&cam_id, false);
+    assert!(!k.streaming("CAM1"));
+    assert!(k.host.pipes.iter().all(|(_, _, log)| log.borrow().1));
 }
 
 #[test]

@@ -15,7 +15,6 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use crate::media::PluginPipeConfig;
 use crate::protocol::http::{HttpRequest, HttpResponse};
 use oxidhome_sdk::bindings::oxidhome::plugin::devices::{CommandResult, DeviceInfo};
 use oxidhome_sdk::bindings::oxidhome::plugin::logging::Level;
@@ -52,8 +51,9 @@ pub trait Host {
     fn blob_write(&mut self, name: &str, data: Vec<u8>, mime: &str) -> Result<String, Error>;
     /// `logging::log`.
     fn log(&mut self, level: Level, message: &str);
-    /// `host-media::open-pipe`.
-    fn open_pipe(&mut self, config: PluginPipeConfig) -> Result<Box<dyn PipeSink>, Error>;
+    /// The writer for track `track` of `device`'s pipeline
+    /// (`host-media::pipeline`, then `pipeline-handle.pipe`).
+    fn pipe(&mut self, device: &str, track: u8) -> Result<Box<dyn PipeSink>, Error>;
 }
 
 /// A `pipe-writer`.

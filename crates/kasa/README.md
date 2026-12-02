@@ -12,8 +12,8 @@ them to authenticate local requests.
 This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypted-kasa-plugin).
 
 > **Status: plugs, switches, dimmers, bulbs, strips and camera controls work; camera
-> video waits on media.** The component targets the `streaming-plugin` world (`oxidhome`
-> `637bff9`):
+> video reaches the host but has no viewer yet.** The component targets the
+> `streaming-plugin` world (`oxidhome` `fe4021c`):
 >
 > - **Works:** discovery by broadcast through the host's discovery socket (the
 >   `255.255.255.255` probe and the subnet broadcast of each local network the grant
@@ -25,9 +25,10 @@ This is a port of the [Scrypted Kasa plugin](https://github.com/sv-tools/scrypte
 >   checks every send, connect and request against the manifest's network rules.
 >   Discovery replies wake the plugin early; every tick, early or on the 1 s fallback
 >   cadence, also runs queued camera commands and due polls.
-> - **Waits on Phase 9:** media. `setup-pipeline` is exported and opens the camera's live
->   stream over HTTPS into `host-media` pipes, but the host doesn't call the export and its
->   `host-media` answers `unavailable`.
+> - **Media:** `setup-pipeline` describes each camera's pipeline, two RTP tracks (H.264
+>   and G.711 µ-law) passed through on demand, and the plugin opens the camera's live
+>   stream over HTTPS into its pipes while the host wants data (`on-demand-change`). The
+>   pipeline has no sinks until the host serves them (OxidHome 9.5/9.6).
 >
 > Everything below the host boundary is also tested natively against fakes: the protocol
 > core, discovery, polling, commands, camera controls and stream re-packetization into
@@ -274,7 +275,7 @@ reuse), nothing more is sent there until discovery finds the device again.
 
 ## Platform gaps
 
-These are what the SDK, the current WIT (`oxidhome:plugin@0.1.0` at oxidhome `637bff9`)
+These are what the SDK, the current WIT (`oxidhome:plugin@0.1.0` at oxidhome `fe4021c`)
 and the host lack for this plugin to run end to end. The plugin doesn't work around any
 of them by changing the WIT. Numbers are kept stable so code comments can refer to them.
 
@@ -324,26 +325,25 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
 
 ### Media (Phase 9)
 
-7. **Pipes aren't linked to pipelines.** `setup-pipeline` returns a `plugin-pipe` source
-   with a `plugin-pipe-config`, and `host-media::open-pipe` returns a writer. Nothing
-   ties the writer to that pipeline, so the plugin opens the pipes and the host has to
-   guess.
-8. **A pipeline has one source.** The camera muxes H.264 and G.711 µ-law on one
-   connection, which allows one live stream per camera. The plugin splits them into two
-   pipes, video and audio, but `media-pipeline` can carry only one, so audio has no way
-   into the pipeline.
-9. **No start/stop signal.** The camera serves a single stream connection, so it should
-   be opened only while someone watches. `activation-policy::on-demand` exists, but the
-   plugin is never told when consumers come and go. Today the stream opens on
-   `setup-pipeline` and runs until it fails.
-10. **`pipe-writer.write` has no timestamps.** The plugin works around it by writing
-    pre-framed RTP from its own packetizer (FU-A, MTU 1400; PCMU 160-sample packets).
-    It stamps arrival time, as the Scrypted plugin does. The stream is drained per tick,
-    and stream data wakes the plugin early (gap 6, at most every 100 ms), so video frames
-    that arrive within one such tick share a timestamp (audio advances by sample count).
-11. **No outbound audio.** There's no way to receive talkback audio from a consumer (a
-    WebRTC client). The 18443 framing is implemented and tested (`protocol::talk`), but
-    nothing can feed it.
+7. **Closed (9.1, oxidhome/oxidhome#252).** The plugin takes its pipe writers from the
+   pipeline's handle (`host-media::pipeline`, then `pipeline-handle.pipe`).
+8. **Closed (9.1, oxidhome/oxidhome#252).** A `plugin-pipe` source has up to four
+   tracks: the camera's video and audio, muxed on its one connection, go into tracks 0
+   and 1.
+9. **Closed (9.1, oxidhome/oxidhome#252).** `on-demand-change` opens the camera's single
+   stream connection when the first consumer comes and closes it 10 s after the last one
+   left. A stream that ends while consumers remain isn't reopened until the next
+   `on-demand-change`.
+10. **Closed (9.1, oxidhome/oxidhome#254).** The host ingests RTP, so the plugin writes
+    pre-framed RTP from its own packetizer (FU-A, MTU 1400; PCMU 160-sample packets),
+    passed through unchanged. It stamps arrival time, as the Scrypted plugin does. The
+    stream is drained per tick, and stream data wakes the plugin early (gap 6, at most
+    every 100 ms), so video frames that arrive within one such tick share a timestamp
+    (audio advances by sample count). The host refuses a malformed packet on its own
+    and the pipeline goes on, so the plugin drops it and keeps streaming.
+11. **No outbound audio yet.** The WIT has a `talkback` sink and reader, but the host
+    answers `unavailable` until WebRTC (9.5), so the plugin describes no talkback sink.
+    The 18443 framing is implemented and tested (`protocol::talk`), but nothing feeds it.
 
 ### Device model
 
@@ -368,10 +368,12 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
 
 ## TODO
 
-- Talkback glue once the WIT has an outbound audio path (gap 11); its 18443 requests
+- Talkback glue once the host serves the `talkback` sink (gap 11); its 18443 requests
   need the camera's pin key too (`HttpRequest::pinned_to`).
 - Snapshot fallback: return the last good JPEG for up to 10 minutes when the camera is
   slow, as the Scrypted plugin does.
+- Sinks (RTSP, WebRTC) once the host serves them (OxidHome 9.5/9.6).
+- Reopen a camera stream that ends while consumers remain (gap 9).
 - Cache SPS/PPS per camera for a fast stream start, once the pipeline can take it.
 - Energy meters on individual strip outlets (HS300). Needs `context.child_ids` on the
   `emeter` calls.

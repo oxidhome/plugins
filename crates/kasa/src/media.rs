@@ -1,143 +1,35 @@
 //! Live video: the camera's mixed multipart stream re-packetized as RTP and
-//! written into `host-media` plugin pipes.
+//! written into the two tracks of the camera's `plugin-pipe` pipeline.
 //!
-//! This is written against the WIT `media` interface of the
-//! `streaming-plugin` world. [`mirror`] restates the subset of its types
-//! this plugin produces, with value semantics (`PartialEq`) the generated
-//! bindings don't have, and [`to_wit`] converts a pipeline for the
-//! `setup-pipeline` export. It can't run end to end until `OxidHome` ships
-//! media (Phase 9): the host's `host-media` is a
-//! placeholder that answers `unavailable`, and several pieces have no WIT
-//! counterpart yet (see the README's "Platform gaps"): the pipeline
-//! returned by `setup-pipeline` and the writer from `open-pipe` aren't
-//! linked, a pipeline has one source while the camera muxes video and
-//! audio on its one connection, and the plugin is told nothing when
-//! consumers come and go.
+//! [`camera_pipeline`] is what `setup-pipeline` returns: H.264 video and
+//! G.711 µ-law audio as RTP tracks, passed through to consumers as they
+//! are, on demand. The host says when the pipeline needs data
+//! (`on-demand-change`); the plugin then opens the camera's stream and a
+//! [`StreamSession`] feeds the pipe writers until the host says it no
+//! longer does, or the stream ends.
 
-pub use mirror::{
-    ActivationPolicy, AudioCodec, ContainerFormat, MediaCodec, MediaPipeline, MediaSource,
-    OutputSink, PipeFormat, PipelineStep, PluginPipeConfig, VideoCodec,
-};
-
-/// The subset of `oxidhome:plugin/media@0.1.0` this plugin produces, same
-/// names and shapes as the WIT; [`to_wit`] maps them one
-/// to one.
-#[allow(missing_docs)]
-pub mod mirror {
-    /// `pipe-format`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum PipeFormat {
-        Rtp,
-    }
-
-    /// `video-codec`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum VideoCodec {
-        H264,
-    }
-
-    /// `audio-codec`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum AudioCodec {
-        PcmMulaw,
-    }
-
-    /// `media-codec`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MediaCodec {
-        Video(VideoCodec),
-        Audio(AudioCodec),
-    }
-
-    /// `plugin-pipe-config`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PluginPipeConfig {
-        pub format: PipeFormat,
-        pub codec: MediaCodec,
-        pub clock_rate: Option<u32>,
-        pub sample_rate: Option<u32>,
-        pub channels: Option<u8>,
-    }
-
-    /// `media-source`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum MediaSource {
-        PluginPipe(PluginPipeConfig),
-    }
-
-    /// `container-format`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ContainerFormat {
-        Rtp,
-    }
-
-    /// `pipeline-step`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum PipelineStep {
-        Demux(ContainerFormat),
-    }
-
-    /// `output-sink`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum OutputSink {
-        Webrtc,
-        Rtsp(String),
-    }
-
-    /// `activation-policy`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ActivationPolicy {
-        OnDemand,
-    }
-
-    /// `media-pipeline`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct MediaPipeline {
-        pub source: MediaSource,
-        pub steps: Vec<PipelineStep>,
-        pub sinks: Vec<OutputSink>,
-        pub activation: ActivationPolicy,
-    }
-}
 use crate::platform::{ByteStream, NetError, PipeSink};
 use crate::protocol::multipart::{MultipartParser, PartKind, SpsPps, StreamError, more_nals_than};
 use crate::protocol::rtp::{
     G711_CLOCK_HZ, G711Packetizer, H264_CLOCK_HZ, H264Packetizer, rtp_ticks,
 };
-use oxidhome_sdk::streaming::media as wit;
+use oxidhome_sdk::bindings::oxidhome::plugin::types::Error;
+use oxidhome_sdk::streaming::media::{
+    self as wit, ActivationPolicy, AudioCodec, MediaPipeline, PipeFormat, PipeTrack, VideoCodec,
+};
 
 /// Most bytes read from the stream per tick.
 pub const MAX_READ_PER_TICK: usize = 1024 * 1024;
 /// Video parts with more NAL units than this are dropped.
 pub const MAX_NALS_PER_PART: usize = 256;
+/// The pipe track the video goes into.
+pub const VIDEO_TRACK: u8 = 0;
+/// The pipe track the audio goes into.
+pub const AUDIO_TRACK: u8 = 1;
 
-/// The video pipe: RTP-framed H.264 at 90 kHz.
-#[must_use]
-pub fn video_pipe_config() -> PluginPipeConfig {
-    PluginPipeConfig {
-        format: PipeFormat::Rtp,
-        codec: MediaCodec::Video(VideoCodec::H264),
-        clock_rate: Some(u32::try_from(H264_CLOCK_HZ).unwrap_or(90_000)),
-        sample_rate: None,
-        channels: None,
-    }
-}
-
-/// The audio pipe: RTP-framed PCMU, 8 kHz mono.
-#[must_use]
-pub fn audio_pipe_config() -> PluginPipeConfig {
-    PluginPipeConfig {
-        format: PipeFormat::Rtp,
-        codec: MediaCodec::Audio(AudioCodec::PcmMulaw),
-        clock_rate: Some(8_000),
-        sample_rate: Some(8_000),
-        channels: Some(1),
-    }
-}
-
-/// A sink name from a camera id: `[a-z0-9_-]{1,64}`. The readable part is
-/// lossy (case, punctuation, length), so a hash of the full id keeps two
-/// cameras from sharing a sink or a snapshot blob.
+/// A name from a camera id: `[a-z0-9_-]{1,64}` (the WIT `sink-name`
+/// grammar). The readable part is lossy (case, punctuation, length), so a
+/// hash of the full id keeps two cameras from sharing a snapshot blob.
 #[must_use]
 pub fn sink_name(kasa_id: &str) -> String {
     // FNV-1a: stable across builds, which `DefaultHasher` isn't.
@@ -159,67 +51,29 @@ pub fn sink_name(kasa_id: &str) -> String {
     format!("{s}-{hash:08x}")
 }
 
-/// What `setup-pipeline` returns for a camera: the video plugin pipe,
-/// depacketized by the host, served over WebRTC and RTSP, on demand (the
-/// camera serves one live stream, so nothing should hold it open while no
-/// one watches).
+/// What `setup-pipeline` returns for a camera: RTP-framed H.264 at 90 kHz
+/// ([`VIDEO_TRACK`]) and PCMU at 8 kHz mono ([`AUDIO_TRACK`]), passed
+/// through without steps, on demand (the camera serves one live stream,
+/// so nothing should hold it open while no one watches). No sinks until
+/// the host serves them (`OxidHome` 9.5/9.6): consumers use the host's
+/// own live view.
 #[must_use]
-pub fn camera_pipeline(kasa_id: &str) -> MediaPipeline {
-    MediaPipeline {
-        source: MediaSource::PluginPipe(video_pipe_config()),
-        steps: vec![PipelineStep::Demux(ContainerFormat::Rtp)],
-        sinks: vec![OutputSink::Webrtc, OutputSink::Rtsp(sink_name(kasa_id))],
-        activation: ActivationPolicy::OnDemand,
-    }
-}
-
-/// `pipe` as the WIT `plugin-pipe-config`.
-#[must_use]
-pub fn to_wit_pipe_config(pipe: &PluginPipeConfig) -> wit::PluginPipeConfig {
-    wit::PluginPipeConfig {
-        format: match pipe.format {
-            PipeFormat::Rtp => wit::PipeFormat::Rtp,
-        },
-        codec: match pipe.codec {
-            MediaCodec::Video(VideoCodec::H264) => wit::MediaCodec::Video(wit::VideoCodec::H264),
-            MediaCodec::Audio(AudioCodec::PcmMulaw) => {
-                wit::MediaCodec::Audio(wit::AudioCodec::PcmMulaw)
-            }
-        },
-        clock_rate: pipe.clock_rate,
-        sample_rate: pipe.sample_rate,
-        channels: pipe.channels,
-    }
-}
-
-/// `pipeline` as the WIT `media-pipeline`, for the `setup-pipeline` export.
-#[must_use]
-pub fn to_wit(pipeline: &MediaPipeline) -> wit::MediaPipeline {
-    wit::MediaPipeline {
-        source: match &pipeline.source {
-            MediaSource::PluginPipe(p) => wit::MediaSource::PluginPipe(to_wit_pipe_config(p)),
-        },
-        steps: pipeline
-            .steps
-            .iter()
-            .map(|s| match s {
-                PipelineStep::Demux(ContainerFormat::Rtp) => {
-                    wit::PipelineStep::Demux(wit::ContainerFormat::Rtp)
-                }
-            })
-            .collect(),
-        sinks: pipeline
-            .sinks
-            .iter()
-            .map(|s| match s {
-                OutputSink::Webrtc => wit::OutputSink::Webrtc,
-                OutputSink::Rtsp(name) => wit::OutputSink::Rtsp(name.clone()),
-            })
-            .collect(),
-        activation: match pipeline.activation {
-            ActivationPolicy::OnDemand => wit::ActivationPolicy::OnDemand,
-        },
-    }
+pub fn camera_pipeline() -> MediaPipeline {
+    wit::plugin_pipe(
+        vec![
+            PipeTrack {
+                clock_rate: Some(90_000),
+                ..wit::video_track(PipeFormat::Rtp, VideoCodec::H264)
+            },
+            PipeTrack {
+                clock_rate: Some(8_000),
+                sample_rate: Some(8_000),
+                channels: Some(1),
+                ..wit::audio_track(PipeFormat::Rtp, AudioCodec::PcmMulaw)
+            },
+        ],
+        ActivationPolicy::OnDemand,
+    )
 }
 
 /// Why a session ended.
@@ -326,9 +180,7 @@ impl StreamSession {
                     }
                     let ts = rtp_ticks(elapsed_us, H264_CLOCK_HZ);
                     for pkt in self.video.packetize(&part.body, ts) {
-                        self.video_pipe
-                            .write(&pkt)
-                            .map_err(|e| SessionEnd::Pipe(format!("{e:?}")))?;
+                        write(self.video_pipe.as_mut(), &pkt)?;
                     }
                 }
                 PartKind::Audio => {
@@ -338,9 +190,7 @@ impl StreamSession {
                     let (pkts, next) = self.audio.packetize(&part.body, start);
                     self.audio_ts = Some(next);
                     for pkt in pkts {
-                        self.audio_pipe
-                            .write(&pkt)
-                            .map_err(|e| SessionEnd::Pipe(format!("{e:?}")))?;
+                        write(self.audio_pipe.as_mut(), &pkt)?;
                     }
                 }
                 PartKind::Other => {}
@@ -356,6 +206,16 @@ impl StreamSession {
     pub fn close(&mut self) {
         self.video_pipe.close();
         self.audio_pipe.close();
+    }
+}
+
+/// Writes one RTP packet. The host refuses a malformed unit on its own
+/// (`invalid-argument`) and the pipeline goes on, so only other errors
+/// (the pipeline stopped, failed or was updated) end the session.
+fn write(pipe: &mut dyn PipeSink, pkt: &[u8]) -> Result<(), SessionEnd> {
+    match pipe.write(pkt) {
+        Ok(()) | Err(Error::InvalidArgument(_)) => Ok(()),
+        Err(e) => Err(SessionEnd::Pipe(format!("{e:?}"))),
     }
 }
 
@@ -459,55 +319,70 @@ mod tests {
         assert!(e.to_string().contains("unexpected boundary"));
     }
 
-    #[test]
-    fn pipeline_description() {
-        let p = camera_pipeline("80DE:AD");
-        assert!(matches!(
-            p.source,
-            MediaSource::PluginPipe(PluginPipeConfig {
-                format: PipeFormat::Rtp,
-                ..
-            })
-        ));
-        assert!(matches!(&p.sinks[1], OutputSink::Rtsp(n) if n.starts_with("kasa-80de-ad-")));
-        assert_ne!(sink_name("cam.1"), sink_name("cam-1"));
-        assert!(matches!(p.activation, ActivationPolicy::OnDemand));
-        assert_eq!(sink_name(&"x".repeat(100)).len(), 64);
-        assert!(matches!(
-            audio_pipe_config().codec,
-            MediaCodec::Audio(AudioCodec::PcmMulaw)
-        ));
+    /// A pipe that refuses every write with `error`.
+    struct Refusing(Error);
+    impl PipeSink for Refusing {
+        fn write(&mut self, _data: &[u8]) -> Result<(), Error> {
+            Err(self.0.clone())
+        }
+        fn close(&mut self) {}
+    }
+
+    fn video_part_session(pipe: Refusing) -> StreamSession {
+        // The empty chunk keeps the stream open past the first pump.
+        let body = Chunks(vec![
+            part("video/x-h264", &[0, 0, 0, 1, 0x65, 1]),
+            Vec::new(),
+        ]);
+        StreamSession::new(
+            "b",
+            Box::new(body),
+            Box::new(pipe),
+            Box::new(Pipe::default()),
+            0,
+            [0; 4],
+        )
     }
 
     #[test]
-    fn pipeline_converts_to_the_wit_types() {
-        let p = to_wit(&camera_pipeline("CAM1"));
+    fn a_refused_unit_does_not_end_the_session() {
+        let mut s = video_part_session(Refusing(Error::InvalidArgument("bad".into())));
+        s.pump(0).unwrap();
+        assert_eq!(s.parts, 1);
+        let mut s = video_part_session(Refusing(Error::Unavailable("stopped".into())));
+        assert!(matches!(s.pump(0), Err(SessionEnd::Pipe(e)) if e.contains("stopped")));
+    }
+
+    #[test]
+    fn pipeline_description() {
+        let p = camera_pipeline();
         let wit::MediaSource::PluginPipe(src) = &p.source else {
             panic!("expected a plugin pipe: {:?}", p.source);
         };
-        assert!(matches!(src.format, wit::PipeFormat::Rtp));
+        let [video, audio] = &src.tracks[..] else {
+            panic!("expected two tracks: {:?}", src.tracks);
+        };
+        assert!(matches!(video.format, PipeFormat::Rtp));
         assert!(matches!(
-            src.codec,
-            wit::MediaCodec::Video(wit::VideoCodec::H264)
+            video.codec,
+            wit::MediaCodec::Video(VideoCodec::H264)
         ));
-        assert_eq!(src.clock_rate, Some(90_000));
-        assert!(matches!(
-            p.steps[..],
-            [wit::PipelineStep::Demux(wit::ContainerFormat::Rtp)]
-        ));
-        assert!(
-            matches!(&p.sinks[..], [wit::OutputSink::Webrtc, wit::OutputSink::Rtsp(n)] if *n == sink_name("CAM1"))
-        );
-        assert!(matches!(p.activation, wit::ActivationPolicy::OnDemand));
-
-        let audio = to_wit_pipe_config(&audio_pipe_config());
+        assert_eq!(u64::from(video.clock_rate.unwrap()), H264_CLOCK_HZ);
+        assert!(matches!(audio.format, PipeFormat::Rtp));
         assert!(matches!(
             audio.codec,
-            wit::MediaCodec::Audio(wit::AudioCodec::PcmMulaw)
+            wit::MediaCodec::Audio(AudioCodec::PcmMulaw)
         ));
-        assert_eq!(
-            (audio.clock_rate, audio.sample_rate, audio.channels),
-            (Some(8_000), Some(8_000), Some(1))
-        );
+        assert_eq!(u64::from(audio.clock_rate.unwrap()), G711_CLOCK_HZ);
+        assert_eq!((audio.sample_rate, audio.channels), (Some(8_000), Some(1)));
+        assert!(p.steps.is_empty() && p.sinks.is_empty() && p.snapshot.is_none());
+        assert!(matches!(p.activation, ActivationPolicy::OnDemand));
+    }
+
+    #[test]
+    fn sink_names_are_distinct_and_bounded() {
+        assert!(sink_name("80DE:AD").starts_with("kasa-80de-ad-"));
+        assert_ne!(sink_name("cam.1"), sink_name("cam-1"));
+        assert_eq!(sink_name(&"x".repeat(100)).len(), 64);
     }
 }
