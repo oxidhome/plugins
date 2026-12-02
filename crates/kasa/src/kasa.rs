@@ -1178,14 +1178,19 @@ impl<H: Host, N: Net> Kasa<H, N> {
             account: self.cfg.credentials(),
             deadline_ms: deadline,
         };
-        let result = smart::call(&mut self.net, &target, &mut session, request);
+        let mut iterations = None;
+        let result = smart::call(
+            &mut self.net,
+            &target,
+            &mut session,
+            request,
+            &mut iterations,
+        );
         let Some(p) = self.devices.get_mut(kasa_id) else {
             return result;
         };
         p.session = session;
-        if let Some(smart::Session::Tpap(s)) = &mut p.session
-            && let Some(n) = s.login_iterations.take()
-        {
+        if let Some(n) = iterations {
             let msg = format!("{}: TPAP login with {n} PBKDF2 iterations", p.ident.name);
             self.host.log(Level::Debug, &msg);
         }

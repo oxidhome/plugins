@@ -155,7 +155,9 @@ fn json_step<N: Net>(
 }
 
 /// Sends `request` (a [`smart`] request), hand-shaking as needed. The
-/// session in `session` is reused, replaced or dropped.
+/// session in `session` is reused, replaced or dropped. `login_iterations`
+/// gets the PBKDF2 iteration count of a TPAP login this call completed,
+/// even when the request then fails.
 ///
 /// # Errors
 ///
@@ -165,6 +167,7 @@ pub fn call<N: Net>(
     target: &Target<'_>,
     session: &mut Option<Session>,
     request: &Value,
+    login_iterations: &mut Option<u32>,
 ) -> Result<Value, Failure> {
     let now = net.monotonic_ms();
     if session.as_ref().is_some_and(|s| now >= s.expires_ms()) {
@@ -173,7 +176,7 @@ pub fn call<N: Net>(
     loop {
         let fresh = session.is_none();
         if fresh {
-            *session = Some(handshake(net, target)?);
+            *session = Some(handshake(net, target, login_iterations)?);
         }
         match send(net, target, session, request) {
             Ok(v) => return Ok(v),
@@ -201,10 +204,17 @@ pub fn call<N: Net>(
     }
 }
 
-fn handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<Session, Failure> {
+fn handshake<N: Net>(
+    net: &mut N,
+    target: &Target<'_>,
+    login_iterations: &mut Option<u32>,
+) -> Result<Session, Failure> {
     match target.scheme.transport {
         Transport::Klap { v2 } => klap_handshake(net, target, v2).map(Session::Klap),
-        Transport::Tpap => tpap_handshake(net, target).map(Session::Tpap),
+        Transport::Tpap => tpap_handshake(net, target).map(|(s, n)| {
+            *login_iterations = Some(n);
+            Session::Tpap(s)
+        }),
     }
 }
 
@@ -331,7 +341,11 @@ fn bound_account<'a>(target: &Target<'a>) -> Result<(String, &'a str), Failure> 
     }
 }
 
-fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Session, Failure> {
+/// The session and the PBKDF2 iteration count the device asked for.
+fn tpap_handshake<N: Net>(
+    net: &mut N,
+    target: &Target<'_>,
+) -> Result<(tpap::Session, u32), Failure> {
     let disc = json_step(net, target, &tpap::discover_request(), "TPAP discover")?;
     let disc = tpap::parse_discover(&disc).map_err(|e| tpap_failure("TPAP discover", e))?;
     if disc.tls {
@@ -376,10 +390,9 @@ fn tpap_handshake<N: Net>(net: &mut N, target: &Target<'_>) -> Result<tpap::Sess
     let proof = tpap::prove(&secret, &reg, &user_random, &x)
         .map_err(|e| tpap_failure("TPAP pake_register", e))?;
     let share = json_step(net, target, &tpap::share_request(&proof), "TPAP pake_share")?;
-    let mut session = tpap::finish(&proof, &share, net.monotonic_ms())
-        .map_err(|e| tpap_failure("TPAP pake_share", e))?;
-    session.login_iterations = Some(reg.iterations);
-    Ok(session)
+    tpap::finish(&proof, &share, net.monotonic_ms())
+        .map_err(|e| tpap_failure("TPAP pake_share", e))
+        .map(|s| (s, reg.iterations))
 }
 
 /// A transport failure on the request itself.

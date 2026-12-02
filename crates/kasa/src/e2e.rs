@@ -2007,6 +2007,23 @@ fn tpap_login_at_the_pbkdf2_floor_is_accepted_and_logged() {
         .collect();
     assert_eq!(logged.len(), 1, "{:?}", k.host.logs);
     assert_eq!(logged[0].0, Level::Debug);
+    // A login whose first request fails is logged too.
+    let d = k.net.smart.get_mut(&EP40M).unwrap();
+    d.expire_session();
+    d.refuse_ds = 2;
+    let r = k.execute_command(&pump, &cmd("c2", cap::SWITCH, "toggle", vec![]));
+    assert!(
+        matches!(r, CommandResult::Err(Error::Unavailable(_))),
+        "{r:?}"
+    );
+    assert_eq!(k.net.smart[&EP40M].handshakes, 2);
+    let logged = k
+        .host
+        .logs
+        .iter()
+        .filter(|(_, m)| m.contains("TPAP login with 1000 PBKDF2 iterations"))
+        .count();
+    assert_eq!(logged, 2, "{:?}", k.host.logs);
     no_secrets_logged(&k);
 }
 

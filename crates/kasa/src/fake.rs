@@ -347,6 +347,8 @@ pub struct FakeSmart {
     pub iterations: u32,
     /// TPAP `pake_share` requests received.
     pub shares: usize,
+    /// Answer this many TPAP `/ds` requests with a session `error_code`.
+    pub refuse_ds: usize,
     login: Option<Login>,
     session: Option<ServerSession>,
 }
@@ -368,6 +370,7 @@ impl FakeSmart {
             rejected: 0,
             iterations: tpap::MIN_ITERATIONS,
             shares: 0,
+            refuse_ds: 0,
             login: None,
             session: None,
         }
@@ -477,6 +480,10 @@ impl FakeSmart {
                 let v: Json = serde_json::from_slice(&req.body).expect("JSON login");
                 let reply = self.tpap_login(&v);
                 resp(200, reply.to_string().into_bytes())
+            }
+            (Transport::Tpap, p) if p.starts_with("/stok=") && self.refuse_ds > 0 => {
+                self.refuse_ds -= 1;
+                resp(200, br#"{"error_code":-40401}"#.to_vec())
             }
             (Transport::Tpap, p) if p.starts_with("/stok=") => {
                 let Some(ServerSession::Tpap(s)) = self.session.clone() else {

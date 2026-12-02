@@ -635,7 +635,6 @@ pub fn finish(proof: &Proof, v: &Value, now_ms: u64) -> Result<Session, TpapErro
         seq: get_u32(r, "start_seq").unwrap_or(1),
         key,
         nonce,
-        login_iterations: None,
         expires_ms: now_ms.saturating_add(expiry.saturating_sub(60).max(60).saturating_mul(1000)),
     })
 }
@@ -674,9 +673,6 @@ pub struct Session {
     nonce: [u8; 12],
     /// Monotonic time after which the session is not used again.
     pub expires_ms: u64,
-    /// The PBKDF2 iteration count the device asked for at this login,
-    /// until the caller takes it for its log.
-    pub login_iterations: Option<u32>,
 }
 
 impl std::fmt::Debug for Session {
