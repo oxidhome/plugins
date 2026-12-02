@@ -276,10 +276,12 @@ struct Demand {
 
 /// Why a stream didn't open.
 enum StartError {
-    /// The pipeline refused its pipes: wait for a new demand signal.
-    Pipe(String),
+    /// Retrying can't help (no credentials, which only change with a
+    /// restart, or the pipeline refused its pipes): wait for a new demand
+    /// signal.
+    Stop(String),
     /// The camera side failed: retry after the backoff.
-    Camera(String),
+    Retry(String),
 }
 
 fn unavailable(msg: impl Into<String>) -> CommandResult {
@@ -2330,19 +2332,20 @@ impl<H: Host, N: Net> Kasa<H, N> {
     }
 
     /// Opens a wanted camera's stream. On a camera-side failure the next
-    /// try waits out the backoff; once the pipeline itself refuses its
-    /// pipes, the plugin waits for a new demand signal instead.
+    /// try waits out the backoff; when retrying can't help (see
+    /// [`StartError::Stop`]), the plugin waits for a new demand signal
+    /// instead.
     fn open_stream(&mut self, kasa_id: &str) {
         let Some(device) = self.demand.get(kasa_id).map(|d| d.device.clone()) else {
             return;
         };
         match self.start_stream(kasa_id, &device) {
             Ok(()) => {}
-            Err(StartError::Pipe(e)) => {
+            Err(StartError::Stop(e)) => {
                 self.demand.remove(kasa_id);
                 self.log(Level::Warn, &format!("{kasa_id}: live stream: {e}"));
             }
-            Err(StartError::Camera(e)) => self.stream_outage(kasa_id, &e),
+            Err(StartError::Retry(e)) => self.stream_outage(kasa_id, &e),
         }
     }
 
@@ -2375,23 +2378,23 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .cfg
             .credentials()
             .map(|(u, p)| (u.to_string(), p.to_string()))
-            .ok_or_else(|| StartError::Camera(CamError::NoCredentials.to_string()))?;
+            .ok_or_else(|| StartError::Stop(CamError::NoCredentials.to_string()))?;
         let host = self
             .devices
             .get(kasa_id)
             .and_then(Physical::host)
-            .ok_or_else(|| StartError::Camera("device is gone or its address is stale".into()))?;
+            .ok_or_else(|| StartError::Retry("device is gone or its address is stale".into()))?;
         // The pipes first: when the pipeline is gone, the camera isn't
         // asked for a stream nobody can take.
         let mut video = self
             .host
             .pipe(device, media::VIDEO_TRACK)
-            .map_err(|e| StartError::Pipe(format!("video pipe: {e:?}")))?;
+            .map_err(|e| StartError::Stop(format!("video pipe: {e:?}")))?;
         let mut audio = match self.host.pipe(device, media::AUDIO_TRACK) {
             Ok(a) => a,
             Err(e) => {
                 video.close();
-                return Err(StartError::Pipe(format!("audio pipe: {e:?}")));
+                return Err(StartError::Stop(format!("audio pipe: {e:?}")));
             }
         };
         let req = multipart::stream_request(&host, camera::STREAM_PORT, &stream_auth(&user, &pass))
@@ -2410,7 +2413,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             Err(e) => {
                 video.close();
                 audio.close();
-                return Err(StartError::Camera(e));
+                return Err(StartError::Retry(e));
             }
         };
         let mut seeds = [0u8; 16];

@@ -335,7 +335,8 @@ of them by changing the WIT. Numbers are kept stable so code comments can refer 
    left. A stream that drops or fails to open while consumers remain is reopened on the
    tick, backing off from 1 s to 30 s (reset once frames flow again), with one warning
    per outage. When the pipeline itself is gone (its pipes or writes answer an error
-   other than a refused packet), the plugin waits for the next `on-demand-change`.
+   other than a refused packet), or no Kasa credentials are configured, the plugin
+   waits for the next `on-demand-change`.
 10. **Closed (9.1, oxidhome/oxidhome#254).** The host ingests RTP, so the plugin writes
     pre-framed RTP from its own packetizer (FU-A, MTU 1400; PCMU 160-sample packets),
     passed through unchanged. It stamps arrival time, as the Scrypted plugin does. The

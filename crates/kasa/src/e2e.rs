@@ -1308,6 +1308,43 @@ fn failed_opens_back_off_to_30_s_and_warn_once() {
 }
 
 #[test]
+fn a_stream_that_drops_before_any_frame_keeps_backing_off() {
+    // Opens, then ends at once.
+    let mut k = with_camera(&creds(), FakeCam::basic());
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    k.tick();
+    assert!(!k.streaming("CAM1"));
+    k.net.advance(1_000);
+    k.tick();
+    assert_eq!(stream_opens(&k), 2);
+    k.tick();
+    assert!(!k.streaming("CAM1"), "dropped again, no frame");
+    k.net.advance(1_999);
+    k.tick();
+    assert_eq!(stream_opens(&k), 2, "backoff doubled to 2 s");
+    k.net.advance(1);
+    k.tick();
+    assert_eq!(stream_opens(&k), 3);
+    assert_eq!(stream_warnings(&k), 1, "still one outage");
+}
+
+#[test]
+fn no_reopen_without_credentials() {
+    // The config loads once, at init, so retrying can't help.
+    let mut k = with_camera(&[], FakeCam::basic());
+    let cam_id = id(&k, "CAM1");
+    k.on_demand_change(&cam_id, true);
+    for _ in 0..5 {
+        k.net.advance(30_000);
+        k.tick();
+    }
+    assert_eq!(stream_opens(&k), 0);
+    assert!(k.host.pipes.is_empty());
+    assert_eq!(stream_warnings(&k), 1);
+}
+
+#[test]
 fn no_reopen_after_demand_ends() {
     let cam = FakeCam {
         stream_fail: Some(NetError::NotSent("refused".into())),
