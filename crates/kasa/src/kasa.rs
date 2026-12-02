@@ -669,10 +669,11 @@ impl<H: Host, N: Net> Kasa<H, N> {
     }
 
     /// The id of the device adopted under `d`'s MAC, when `d` names a
-    /// different, unknown id. Only a device whose id *is* its stored MAC
-    /// (adopted without a deviceId) qualifies, or either side is KLAP/TPAP:
-    /// a device that answers both protocols may name itself differently
-    /// on each.
+    /// different, unknown id. A device whose id *is* its stored MAC
+    /// (adopted without a deviceId) qualifies, and so does any plug,
+    /// switch, dimmer or strip whose reply is one too: a device that answers
+    /// both protocols (IOT and KLAP/TPAP) may name itself differently on
+    /// each, in either order and on every run.
     fn mac_adopted(&self, d: &Discovered) -> Option<String> {
         if self.devices.contains_key(&d.id) {
             return None;
@@ -686,9 +687,7 @@ impl<H: Host, N: Net> Kasa<H, N> {
             .find(|(id, p)| {
                 p.ident.mac.as_deref().is_some_and(|m| norm_mac(m) == mac)
                     && (p.ident.mac.as_deref() == Some(id.as_str())
-                        || ((p.smart.is_some() || d.smart.is_some())
-                            && smart_capable(p.class)
-                            && d.class.is_some_and(smart_capable)))
+                        || (smart_capable(p.class) && d.class.is_some_and(smart_capable)))
             })
             .map(|(id, _)| id.clone())
     }

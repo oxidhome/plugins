@@ -2184,3 +2184,40 @@ fn tpap_device_asking_for_the_account_without_an_owner_is_not_tried() {
     assert_eq!((d.handshakes, d.rejected), (0, 0), "no proof was sent");
     assert!(k.host.logs.iter().any(|(_, m)| m.contains("names none")));
 }
+
+#[test]
+fn a_device_found_on_klap_first_keeps_one_identity_on_iot() {
+    // Third-party Compatibility off at first: only 20002 answers.
+    let mut k = smart_discovered(&creds(), vec![(KS225, ks225())]);
+    assert!(k.device_id_of("KS225ID").is_some());
+    // Turned on: port 9999 answers too, under another id (same MAC).
+    let mut iot = dimmer();
+    iot.sysinfo["mac"] = json!("AA:BB:CC:00:00:01");
+    k.net.iot.insert(KS225, iot);
+    // Two more discovery runs (every 300 s).
+    for _ in 0..1300 {
+        k.tick();
+        k.net.advance(500);
+    }
+    assert!(
+        k.device_id_of("DIM1").is_none(),
+        "no duplicate: {:?}",
+        k.host.devices
+    );
+    assert_eq!(k.host.devices.len(), 1, "{:?}", k.host.devices);
+    let dev = id(&k, "KS225ID");
+    let r = k.execute_command(
+        &dev,
+        &cmd(
+            "c",
+            cap::SWITCH,
+            "set",
+            vec![kv("state", Value::BoolVal(true))],
+        ),
+    );
+    assert!(
+        matches!(r, CommandResult::OkWithState(_)),
+        "{r:?} {:?}",
+        k.host.logs
+    );
+}
